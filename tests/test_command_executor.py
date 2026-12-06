@@ -6,7 +6,8 @@ with mocked process handles (no real training).
 
 import os
 import tempfile
-import threading
+import subprocess
+import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -141,7 +142,7 @@ class TestWaitForTrainingToEnd(unittest.TestCase):
 
         with (
             patch.object(ce, "log") as mock_log,
-            patch.object(ce, "output_message") as mock_msg,
+            patch.object(ce, "_spawn_failure_popup") as mock_msg,
             patch.object(ce, "read_log_tail", return_value="Traceback: OOM"),
             patch.object(ce.time, "sleep"),
         ):
@@ -179,7 +180,7 @@ class TestWaitForTrainingToEnd(unittest.TestCase):
 
         with (
             patch.object(ce, "log") as mock_log,
-            patch.object(ce, "output_message") as mock_msg,
+            patch.object(ce, "_spawn_failure_popup") as mock_msg,
             patch.object(ce.time, "sleep"),
         ):
             executor.wait_for_training_to_end()
@@ -201,7 +202,7 @@ class TestWaitForTrainingToEnd(unittest.TestCase):
 
         with (
             patch.object(ce, "log") as mock_log,
-            patch.object(ce, "output_message") as mock_msg,
+            patch.object(ce, "_spawn_failure_popup") as mock_msg,
             patch.object(ce.time, "sleep"),
         ):
             executor.wait_for_training_to_end()
@@ -250,29 +251,54 @@ class TestWaitForTrainingToEnd(unittest.TestCase):
         proc.returncode = 1
         executor.process = proc
 
-        popup_open = threading.Event()
-        release = threading.Event()
-
-        def blocking_popup(**kwargs):
-            popup_open.set()
-            release.wait(5)  # the user has not closed the pop-up yet
+        popup = MagicMock()
+        popup.poll.return_value = None  # the user has not closed it yet
 
         with (
             patch.object(ce, "log"),
             patch.object(ce.gr, "Warning") as mock_warning,
-            patch.object(ce, "output_message", side_effect=blocking_popup),
+            patch.object(ce, "_spawn_failure_popup", return_value=popup) as spawn,
             patch.object(ce, "read_log_tail", return_value=""),
             patch.object(ce.time, "sleep"),
         ):
             start_btn, stop_btn = executor.wait_for_training_to_end()
-            self.assertTrue(popup_open.wait(2), "pop-up was not shown")
-            release.set()
 
-        # Returned while the pop-up was still open.
+        spawn.assert_called_once()
+        self.assertIn("exit code 1", spawn.call_args.args[0])
+        self.assertEqual(executor._failure_popups, [popup])
+        # Returned while the pop-up is still open.
         self.assertTrue(start_btn.visible)
         self.assertFalse(stop_btn.visible)
         mock_warning.assert_called_once()
         self.assertIn("1", mock_warning.call_args.args[0])
+
+    def test_start_closes_open_failure_popups(self):
+        """Pressing Start closes 'Training failed' windows the user left open."""
+        executor = self._make_executor(headless=False)
+        # Stand-in for an open pop-up window process.
+        popup = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        closed = MagicMock()
+        closed.poll.return_value = 0  # already closed by the user
+        executor._failure_popups = [popup, closed]
+        try:
+            with patch.object(ce, "log"):
+                executor.execute_command(
+                    [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL
+                )
+            popup.wait(10)
+            self.assertIsNotNone(popup.returncode)
+            closed.terminate.assert_not_called()
+            self.assertEqual(executor._failure_popups, [])
+        finally:
+            if popup.poll() is None:
+                popup.kill()
+            executor.process.wait(10)
+
+    def test_failure_popup_script_is_valid(self):
+        path = ce._FAILURE_POPUP_SCRIPT
+        self.assertTrue(os.path.isfile(path), path)
+        with open(path, encoding="utf-8") as f:
+            compile(f.read(), path, "exec")
 
     def test_stale_handler_keeps_stop_for_new_training(self):
         """A handler for a finished run must not show Start while a newer
@@ -293,7 +319,7 @@ class TestWaitForTrainingToEnd(unittest.TestCase):
         with (
             patch.object(ce, "log"),
             patch.object(ce.gr, "Warning"),
-            patch.object(ce, "output_message"),
+            patch.object(ce, "_spawn_failure_popup"),
             patch.object(executor, "_collect_log_tail", side_effect=start_new_training),
             patch.object(ce.time, "sleep"),
         ):
@@ -312,7 +338,7 @@ class TestWaitForTrainingToEnd(unittest.TestCase):
         with (
             patch.object(ce, "log") as mock_log,
             patch.object(ce.gr, "Warning"),
-            patch.object(ce, "output_message"),
+            patch.object(ce, "_spawn_failure_popup"),
             patch.object(ce, "read_log_tail", return_value=""),
             patch.object(ce.time, "sleep"),
         ):

@@ -12,7 +12,6 @@ from typing import Deque, Optional, TextIO, Tuple
 import gradio as gr
 import psutil
 
-from .common_gui import output_message
 from .custom_logging import setup_logging
 
 # Set up logging
@@ -21,8 +20,27 @@ log = setup_logging()
 # Folder holding the sitecustomize.py auto-loaded by piped training processes.
 _CHILD_CONSOLE_DIR = os.path.join(os.path.dirname(__file__), "child_console")
 
-# Serializes desktop pop-ups (Tk) opened from worker threads.
-_POPUP_LOCK = threading.Lock()
+# "Training failed" window, run as its own process (see failure_popup.py).
+_FAILURE_POPUP_SCRIPT = os.path.join(os.path.dirname(__file__), "failure_popup.py")
+
+
+def _spawn_failure_popup(message: str, title: str = "Training failed"):
+    """Open the failure window in a separate process; returns its Popen."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console on Windows
+    proc = subprocess.Popen(
+        [sys.executable, _FAILURE_POPUP_SCRIPT, title],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+    )
+    try:
+        proc.stdin.write(message.encode("utf-8", errors="replace"))
+        proc.stdin.close()
+    except OSError:
+        pass
+    return proc
+
 
 # How many trailing log lines to attach to a failure summary.
 _DEFAULT_LOG_TAIL_LINES = 40
@@ -202,6 +220,8 @@ class CommandExecutor:
         self._on_finish = None
         # Process whose end was already reported by wait_for_training_to_end.
         self._reported_process = None
+        # Open "Training failed" windows (separate processes).
+        self._failure_popups: list = []
 
         with gr.Row():
             self.button_run = gr.Button("Start training", variant="primary")
@@ -229,6 +249,9 @@ class CommandExecutor:
             # Reconstruct the safe command string for display
             command_to_run = " ".join(run_cmd)
             log.info(f"Executing command: {command_to_run}")
+
+            # A previous failure's window is no longer relevant.
+            self.close_failure_popups()
 
             self._stopped_by_user = False
             self._output_lines = collections.deque(maxlen=_DEFAULT_LOG_TAIL_LINES)
@@ -331,22 +354,32 @@ class CommandExecutor:
 
         The pop-up used to be shown inside this event handler, so the Start /
         Stop buttons only came back once it was closed — and it often opened
-        behind the browser. Training started again meanwhile then raced with
-        the stale handler and left the buttons in the wrong state.
+        behind the browser. It now runs as its own process, which
+        close_failure_popups() ends when a new training is started.
         """
         if self.headless:
             return
+        try:
+            self._failure_popups.append(_spawn_failure_popup(message))
+        except Exception as e:  # no display, Tk missing, ...
+            log.debug(f"Could not show the failure pop-up: {e}")
 
-        def _show():
-            with _POPUP_LOCK:  # one Tk dialog at a time
+    def close_failure_popups(self) -> None:
+        """Close any 'Training failed' windows still open."""
+        popups, self._failure_popups = self._failure_popups, []
+        for popup in popups:
+            if popup.poll() is None:
                 try:
-                    output_message(msg=message, title="Training failed")
-                except Exception as e:  # no display, Tk error, ...
-                    log.debug(f"Could not show the failure pop-up: {e}")
-
-        threading.Thread(
-            target=_show, name="training-failed-popup", daemon=True
-        ).start()
+                    # The venv's python.exe may run the real interpreter as a
+                    # child process, which owns the window: end both.
+                    for child in psutil.Process(popup.pid).children(recursive=True):
+                        child.kill()
+                except (psutil.Error, OSError, TypeError, ValueError):
+                    pass
+                try:
+                    popup.terminate()
+                except OSError:
+                    pass
 
     def wait_for_training_to_end(self):
         process = self.process
