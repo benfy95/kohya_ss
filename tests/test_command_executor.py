@@ -6,6 +6,7 @@ with mocked process handles (no real training).
 
 import os
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -156,9 +157,8 @@ class TestWaitForTrainingToEnd(unittest.TestCase):
             any("OOM" in m or "Traceback" in m for m in error_msgs),
             msg=error_msgs,
         )
-        mock_msg.assert_called()
-        msg_arg = mock_msg.call_args.kwargs.get("msg") or mock_msg.call_args[0][0]
-        self.assertIn("7", msg_arg)
+        # Headless: no desktop pop-up (the log above carries the message).
+        mock_msg.assert_not_called()
 
         # Idle: Start visible, Stop hidden (headless keeps Stop visible per existing)
         self.assertTrue(
@@ -237,6 +237,89 @@ class TestWaitForTrainingToEnd(unittest.TestCase):
         with patch.object(ce, "log"), patch.object(ce.time, "sleep"):
             start_btn, stop_btn = executor.wait_for_training_to_end()
 
+        self.assertTrue(start_btn.visible)
+        self.assertFalse(stop_btn.visible)
+
+    def test_failure_popup_does_not_block_button_reset(self):
+        """Regression: the 'Training failed' pop-up used to run inside this
+        handler, so Start/Stop stayed wrong until it was closed (it often
+        opened behind the browser), and a new Start then raced with it."""
+        executor = self._make_executor(headless=False)
+        proc = MagicMock()
+        proc.poll.return_value = 1
+        proc.returncode = 1
+        executor.process = proc
+
+        popup_open = threading.Event()
+        release = threading.Event()
+
+        def blocking_popup(**kwargs):
+            popup_open.set()
+            release.wait(5)  # the user has not closed the pop-up yet
+
+        with (
+            patch.object(ce, "log"),
+            patch.object(ce.gr, "Warning") as mock_warning,
+            patch.object(ce, "output_message", side_effect=blocking_popup),
+            patch.object(ce, "read_log_tail", return_value=""),
+            patch.object(ce.time, "sleep"),
+        ):
+            start_btn, stop_btn = executor.wait_for_training_to_end()
+            self.assertTrue(popup_open.wait(2), "pop-up was not shown")
+            release.set()
+
+        # Returned while the pop-up was still open.
+        self.assertTrue(start_btn.visible)
+        self.assertFalse(stop_btn.visible)
+        mock_warning.assert_called_once()
+        self.assertIn("1", mock_warning.call_args.args[0])
+
+    def test_stale_handler_keeps_stop_for_new_training(self):
+        """A handler for a finished run must not show Start while a newer
+        training (started meanwhile) is running."""
+        executor = self._make_executor(headless=False)
+        old = MagicMock()
+        old.poll.return_value = 1
+        old.returncode = 1
+        new = MagicMock()
+        new.poll.return_value = None  # running
+
+        executor.process = old
+
+        def start_new_training(*args, **kwargs):
+            executor.process = new  # user clicked Start again meanwhile
+            return ""
+
+        with (
+            patch.object(ce, "log"),
+            patch.object(ce.gr, "Warning"),
+            patch.object(ce, "output_message"),
+            patch.object(executor, "_collect_log_tail", side_effect=start_new_training),
+            patch.object(ce.time, "sleep"),
+        ):
+            start_btn, stop_btn = executor.wait_for_training_to_end()
+
+        self.assertFalse(start_btn.visible)
+        self.assertTrue(stop_btn.visible)
+
+    def test_end_reported_once_for_stacked_handlers(self):
+        executor = self._make_executor(headless=False)
+        proc = MagicMock()
+        proc.poll.return_value = 1
+        proc.returncode = 1
+        executor.process = proc
+
+        with (
+            patch.object(ce, "log") as mock_log,
+            patch.object(ce.gr, "Warning"),
+            patch.object(ce, "output_message"),
+            patch.object(ce, "read_log_tail", return_value=""),
+            patch.object(ce.time, "sleep"),
+        ):
+            executor.wait_for_training_to_end()
+            start_btn, stop_btn = executor.wait_for_training_to_end()
+
+        self.assertEqual(mock_log.error.call_count, 1)
         self.assertTrue(start_btn.visible)
         self.assertFalse(stop_btn.visible)
 

@@ -21,6 +21,9 @@ log = setup_logging()
 # Folder holding the sitecustomize.py auto-loaded by piped training processes.
 _CHILD_CONSOLE_DIR = os.path.join(os.path.dirname(__file__), "child_console")
 
+# Serializes desktop pop-ups (Tk) opened from worker threads.
+_POPUP_LOCK = threading.Lock()
+
 # How many trailing log lines to attach to a failure summary.
 _DEFAULT_LOG_TAIL_LINES = 40
 
@@ -197,6 +200,8 @@ class CommandExecutor:
         self._console_state = {"mid_line": False}
         # Optional callable run after a successful or user-stopped run.
         self._on_finish = None
+        # Process whose end was already reported by wait_for_training_to_end.
+        self._reported_process = None
 
         with gr.Row():
             self.button_run = gr.Button("Start training", variant="primary")
@@ -315,20 +320,55 @@ class CommandExecutor:
         # custom_logging writes the GUI log here (cwd-relative).
         return read_log_tail("setup.log", max_lines=_DEFAULT_LOG_TAIL_LINES)
 
+    def _buttons_idle(self):
+        return gr.Button(visible=True), gr.Button(visible=False or self.headless)
+
+    def _buttons_running(self):
+        return gr.Button(visible=False or self.headless), gr.Button(visible=True)
+
+    def _show_failure_popup(self, message: str) -> None:
+        """Desktop pop-up for a failed training, without blocking the caller.
+
+        The pop-up used to be shown inside this event handler, so the Start /
+        Stop buttons only came back once it was closed — and it often opened
+        behind the browser. Training started again meanwhile then raced with
+        the stale handler and left the buttons in the wrong state.
+        """
+        if self.headless:
+            return
+
+        def _show():
+            with _POPUP_LOCK:  # one Tk dialog at a time
+                try:
+                    output_message(msg=message, title="Training failed")
+                except Exception as e:  # no display, Tk error, ...
+                    log.debug(f"Could not show the failure pop-up: {e}")
+
+        threading.Thread(
+            target=_show, name="training-failed-popup", daemon=True
+        ).start()
+
     def wait_for_training_to_end(self):
-        while self.is_running():
+        process = self.process
+        while process is not None and process.poll() is None:
             time.sleep(1)
             log.debug("Waiting for training to end...")
+
+        if process is None or process is self._reported_process:
+            # Nothing to report (or an earlier handler already did): just
+            # reflect whatever is running now.
+            return (
+                self._buttons_running() if self.is_running() else self._buttons_idle()
+            )
+        self._reported_process = process
 
         self._join_tee()
         self._end_console_line()
 
-        returncode: Optional[int] = None
-        if self.process is not None:
-            # Ensure returncode is populated after the process has exited.
-            returncode = self.process.poll()
-            if returncode is None:
-                returncode = self.process.returncode
+        # Ensure returncode is populated after the process has exited.
+        returncode: Optional[int] = process.poll()
+        if returncode is None:
+            returncode = process.returncode
 
         include_tail = returncode not in (None, 0) and not self._stopped_by_user
         log_tail = self._collect_log_tail() if include_tail else ""
@@ -340,7 +380,11 @@ class CommandExecutor:
 
         if level == "error":
             log.error(message)
-            output_message(msg=message, title="Training failed", headless=self.headless)
+            gr.Warning(
+                message.split("\n", 1)[0] + " See the console for the last log lines.",
+                duration=None,
+            )
+            self._show_failure_popup(message)
         else:
             log.info(message)
 
@@ -351,7 +395,8 @@ class CommandExecutor:
             except Exception as e:  # post-processing must not break the UI
                 log.error(f"Post-training step failed: {e}")
 
-        return gr.Button(visible=True), gr.Button(visible=False or self.headless)
+        # A new training may have been started meanwhile: keep its Stop button.
+        return self._buttons_running() if self.is_running() else self._buttons_idle()
 
     def is_running(self):
         """
