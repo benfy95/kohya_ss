@@ -35,8 +35,16 @@ class TestInfoTooltipGradio6(unittest.TestCase):
         assets = (
             Path(gradio.__file__).resolve().parent / "templates" / "frontend" / "assets"
         )
-        info_js = sorted(assets.glob("Info-*.js"))
-        self.assertTrue(info_js, f"no Info-*.js under {assets}")
+        # Gradio <= 6.17 shipped Info as its own Info-*.js chunk; later builds
+        # bundle it into another chunk (and Info-*.js can match unrelated
+        # Mermaid chunks on case-insensitive file systems), so search every
+        # asset for the rendered class.
+        info_js = [
+            p
+            for p in sorted(assets.glob("*.js"))
+            if 'class="info-text' in p.read_text(encoding="utf-8", errors="replace")
+        ]
+        self.assertTrue(info_js, f"no Info component bundle under {assets}")
         body = info_js[0].read_text(encoding="utf-8", errors="replace")
         self.assertRegex(
             body,
