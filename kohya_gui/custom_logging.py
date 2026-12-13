@@ -16,13 +16,17 @@ def setup_logging(clean=False, debug=False):
     global log
 
     if log is not None:
+        # Every module calls this at import, before the launcher has read --debug.
+        if debug:
+            for handler in log.handlers:
+                handler.setLevel(logging.DEBUG)
         return log
 
     try:
         if clean and os.path.isfile("setup.log"):
             os.remove("setup.log")
         time.sleep(0.1)  # prevent race condition
-    except:
+    except Exception:
         pass
 
     if sys.version_info >= (3, 9):

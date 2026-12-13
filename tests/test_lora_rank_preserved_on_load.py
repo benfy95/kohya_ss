@@ -35,8 +35,10 @@ class TestRankNotOverwrittenByLoraTypeChange(unittest.TestCase):
         )
         cls.outputs = list(dep.outputs)
 
-    def _updates(self, lora_type, conv_dim=4, network_dim=8):
-        result = self.handler(lora_type, conv_dim, network_dim)
+    def _updates(self, lora_type):
+        # The handler takes only LoRA_type: the rank sliders are not inputs at
+        # all, so a stale on-screen rank cannot be read back (GH #3606).
+        result = self.handler(lora_type)
         return dict(zip([id(c) for c in self.outputs], result))
 
     def test_rank_values_are_not_written_back(self):

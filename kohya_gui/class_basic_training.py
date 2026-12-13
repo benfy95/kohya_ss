@@ -96,7 +96,7 @@ class BasicTraining:
             # Initialize the maximum train epochs input
             self.max_train_epochs = gr.Number(
                 label="Max train epoch",
-                info="training epochs (overrides max_train_steps). 0 = no override",
+                info="training epochs (overrides max_train_steps). 0 = no override; with steps also 0, Epoch is used",
                 step=1,
                 # precision=0,
                 minimum=0,
@@ -105,7 +105,7 @@ class BasicTraining:
             # Initialize the maximum train steps input
             self.max_train_steps = gr.Number(
                 label="Max train steps",
-                info="Overrides # training steps. 0 = no override",
+                info="Overrides # training steps. 0 = no override; with epochs also 0, Epoch is used",
                 step=1,
                 # precision=0,
                 value=self.config.get("basic.max_train_steps", 1600),
@@ -122,6 +122,7 @@ class BasicTraining:
                 choices=["", ".cap", ".caption", ".txt"],
                 value=".txt",
                 interactive=True,
+                allow_custom_value=True,
             )
 
     def init_precision_and_resources_controls(self) -> None:
@@ -257,12 +258,21 @@ class BasicTraining:
                 else "Learning rate"
             )
             # Initialize the learning rate number input
+            # sd-scripts: `learning_rate` is the base rate; the U-Net and the
+            # text encoder use it unless they have their own (unet_lr,
+            # text_encoder_lr). Fine-tuning and DreamBooth have a rate per part.
+            lr_info = (
+                "Learning rate of the U-Net (the text encoders have their own below)"
+                if self.finetuning or self.dreambooth
+                else "Base learning rate. The U-Net and the text encoder use it "
+                "unless they have their own rate"
+            )
             self.learning_rate = gr.Number(
                 label=lr_label,
                 value=self.config.get("basic.learning_rate", self.learning_rate_value),
                 minimum=-1,
                 maximum=1,
-                info="Set to 0 to not train the Unet",
+                info=lr_info,
             )
             # Initialize the learning rate TE number input
             self.learning_rate_te = gr.Number(

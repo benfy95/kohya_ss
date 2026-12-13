@@ -293,7 +293,11 @@ class TestResizeSvdMethod(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".safetensors", delete=False) as f:
             path = f.name
         try:
-            with patch.object(resize_lora_gui.subprocess, "run") as run:
+            # Resize runs through the tool runner (with a Stop button) since v28.
+            with (
+                patch.object(resize_lora_gui.runner, "run", return_value=0) as run,
+                patch.object(resize_lora_gui.runner, "report"),
+            ):
                 resize_lora_gui.resize_lora(
                     path,
                     8,

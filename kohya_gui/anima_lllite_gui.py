@@ -9,7 +9,6 @@ those options are intentionally not exposed here.
 import json
 import os
 import time
-import toml
 
 from datetime import datetime
 
@@ -44,6 +43,7 @@ from .common_gui import (
     try_save_training_config,
     update_my_data,
     validate_args_setting,
+    validate_extra_args,
     write_toml_config,
     validate_file_path,
     validate_folder_path,
@@ -56,7 +56,6 @@ log = setup_logging()
 
 executor = None
 
-use_shell = False
 train_state_value = time.time()
 
 # Populated by anima_lllite_tab() with the (param_name, component) pairs backing
@@ -499,6 +498,14 @@ def train_model(
     if not validate_args_setting(optimizer_args):
         return TRAIN_BUTTON_VISIBLE
 
+    if not validate_extra_args(
+        {
+            "Extra accelerate launch arguments": extra_accelerate_launch_args,
+        },
+        headless,
+    ):
+        return TRAIN_BUTTON_VISIBLE
+
     # Backend asserts if both compile paths are set (anima_train_control_net_lllite.py).
     if anima_compile and anima_torch_compile:
         log.error(
@@ -652,7 +659,9 @@ def train_model(
         "sigmoid_scale": float(anima_sigmoid_scale),
         "qwen3_max_token_length": int(anima_qwen3_max_token_length),
         "t5_max_token_length": int(anima_t5_max_token_length),
-        "attn_mode": anima_attn_mode if anima_attn_mode != "torch" else None,
+        # Always emitted (blank means torch): anima_train_control_net_lllite.py has
+        # no None -> "torch" fallback.
+        "attn_mode": anima_attn_mode or "torch",
         "split_attn": anima_split_attn,
         "vae_chunk_size": (int(anima_vae_chunk_size) if anima_vae_chunk_size else None),
         "vae_disable_cache": anima_vae_disable_cache,
@@ -795,10 +804,8 @@ def train_model(
 def anima_lllite_tab(
     headless=False,
     config: KohyaSSGUIConfig = {},
-    use_shell_flag: bool = False,
 ):
-    global use_shell, executor
-    use_shell = use_shell_flag
+    global executor
 
     dummy_db_true = gr.Checkbox(value=True, visible=False)
     dummy_db_false = gr.Checkbox(value=False, visible=False)

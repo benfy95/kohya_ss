@@ -2,7 +2,6 @@ import gradio as gr
 import json
 import os
 import time
-import toml
 
 from datetime import datetime
 from .common_gui import (
@@ -29,6 +28,7 @@ from .common_gui import (
     validate_model_path,
     validate_toml_file,
     validate_args_setting,
+    validate_extra_args,
     setup_environment,
     write_toml_config,
 )
@@ -45,7 +45,6 @@ log = setup_logging()
 # Setup command executor
 executor = None
 
-use_shell = False
 train_state_value = time.time()
 
 # Populated by leco_tab() with the (param_name, component) pairs backing
@@ -398,6 +397,14 @@ def train_model(
     if not validate_args_setting(optimizer_args):
         return TRAIN_BUTTON_VISIBLE
 
+    if not validate_extra_args(
+        {
+            "Extra accelerate launch arguments": extra_accelerate_launch_args,
+        },
+        headless,
+    ):
+        return TRAIN_BUTTON_VISIBLE
+
     #
     # Validate paths
     #
@@ -553,6 +560,11 @@ def train_model(
     run_cmd.append("--config_file")
     run_cmd.append(rf"{tmpfilename}")
 
+    # argparse checks the required --prompts_file before it reads the TOML, so it
+    # also has to be on the command line.
+    run_cmd.append("--prompts_file")
+    run_cmd.append(rf"{prompts_file}")
+
     run_cmd = run_cmd_advanced_training(run_cmd=run_cmd)
 
     if print_only:
@@ -585,10 +597,8 @@ def train_model(
 def leco_tab(
     headless=False,
     config: KohyaSSGUIConfig = {},
-    use_shell_flag: bool = False,
 ):
-    global use_shell, executor
-    use_shell = use_shell_flag
+    global executor
 
     dummy_db_true = gr.Checkbox(value=True, visible=False)
     dummy_db_false = gr.Checkbox(value=False, visible=False)

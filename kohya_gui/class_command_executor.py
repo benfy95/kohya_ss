@@ -13,6 +13,7 @@ import gradio as gr
 import psutil
 
 from .custom_logging import setup_logging
+from .redaction import redact_command
 
 # Set up logging
 log = setup_logging()
@@ -88,8 +89,9 @@ def drain_stream_to_buffer(
     hiding live console logs. Output is forwarded in chunks (not lines) so
     carriage-return progress bars (tqdm) keep updating in place and colour
     codes reach the console unchanged. ``stream`` may be binary (decoded as
-    UTF-8) or text. Lines in ``buffer`` are split on ``\\n``/``\\r`` and have
-    ANSI codes removed. Safe to call on a background thread.
+    UTF-8) or text. ``buffer`` gets one entry per ``\\n``-terminated line —
+    for a ``\\r`` redraw (tqdm) only its last frame (GH #3607) — with ANSI
+    codes removed. Safe to call on a background thread.
 
     ``console_state["mid_line"]`` records whether the console cursor was left
     mid-line (e.g. an open progress bar), so the GUI can end that line before
@@ -99,31 +101,43 @@ def drain_stream_to_buffer(
     read = getattr(stream, "read1", None) or stream.read
     pending = ""
 
-    def _keep(parts):
-        for part in parts:
-            part = strip_ansi(part).rstrip()
-            if part:
-                buffer.append(part)
+    def _keep(line: str) -> None:
+        line = strip_ansi(line.rstrip("\r").rsplit("\r", 1)[-1]).rstrip()
+        if line:
+            buffer.append(line)
+
+    def _feed(text: str) -> None:
+        nonlocal pending
+        if not text:
+            return
+        if dest is not None:
+            try:
+                dest.write(text)
+                dest.flush()
+            except (OSError, ValueError, UnicodeEncodeError):
+                # Console gone, or one that cannot show the text (legacy
+                # Windows code page): drop it, keep draining.
+                pass
+            if console_state is not None:
+                console_state["mid_line"] = not text.endswith("\n")
+        *lines, pending = (pending + text).split("\n")
+        for line in lines:
+            _keep(line)
+        # A long-lived tqdm bar sends many \r frames and no \n: keep only the
+        # last frame (and any trailing \r, so a \r\n split across reads works).
+        cut = pending.rstrip("\r").rfind("\r")
+        if cut >= 0:
+            pending = pending[cut + 1 :]
 
     try:
         while True:
             chunk = read(chunk_size)
             if not chunk:
                 break
-            text = decoder.decode(chunk) if isinstance(chunk, bytes) else chunk
-            if dest is not None and text:
-                try:
-                    dest.write(text)
-                    dest.flush()
-                except (OSError, ValueError):
-                    pass
-                if console_state is not None:
-                    console_state["mid_line"] = not text.endswith("\n")
-            parts = re.split(r"\r\n|\r|\n", pending + text)
-            pending = parts.pop()
-            _keep(parts)
-        tail = decoder.decode(b"", final=True)
-        _keep([pending + tail])
+            _feed(decoder.decode(chunk) if isinstance(chunk, bytes) else chunk)
+        _feed(decoder.decode(b"", final=True))
+        if pending:
+            _keep(pending)
     except (OSError, ValueError):
         # Stream closed underfoot (process exit) — ignore.
         pass
@@ -198,6 +212,30 @@ def summarize_training_end(
     return "error", msg
 
 
+def kill_process_tree(pid: int) -> bool:
+    """Kill the process ``pid`` and all its children. True if it was killed.
+
+    Shared by the training tabs (``CommandExecutor``) and the tool tabs
+    (``ToolRunner``).
+    """
+    try:
+        parent = psutil.Process(pid)
+        for child in parent.children(recursive=True):
+            child.kill()
+        parent.kill()
+        log.info("The running process has been terminated.")
+        return True
+    except psutil.NoSuchProcess:
+        # Explicitly handle the case where the process does not exist
+        log.info(
+            "The process does not exist. It might have terminated before the kill command was issued."
+        )
+    except Exception as e:
+        # General exception handling for any other errors
+        log.info(f"Error when terminating process: {e}")
+    return False
+
+
 class CommandExecutor:
     """
     A class to execute and manage commands.
@@ -247,8 +285,7 @@ class CommandExecutor:
             log.info("The command is already running. Please wait for it to finish.")
         else:
             # Reconstruct the safe command string for display
-            command_to_run = " ".join(run_cmd)
-            log.info(f"Executing command: {command_to_run}")
+            log.info(f"Executing command: {redact_command(run_cmd)}")
 
             # A previous failure's window is no longer relevant.
             self.close_failure_popups()
@@ -261,7 +298,8 @@ class CommandExecutor:
 
             # Tee child stdout/stderr into a ring buffer (and the console) so
             # failure summaries can include a traceback tail. Skip if the
-            # caller already redirected either stream.
+            # caller already redirected either stream. The pipe stays binary:
+            # text mode would turn every tqdm "\r" into a new line (#3607).
             tee_output = "stdout" not in kwargs and "stderr" not in kwargs
             popen_kwargs = dict(kwargs)
             if tee_output:
@@ -295,24 +333,10 @@ class CommandExecutor:
         Kill the currently running command and its child processes.
         """
         if self.is_running():
-            try:
-                # Get the parent process and kill all its children
-                parent = psutil.Process(self.process.pid)
-                for child in parent.children(recursive=True):
-                    child.kill()
-                parent.kill()
+            if kill_process_tree(self.process.pid):
                 self._stopped_by_user = True
                 self._join_tee(timeout=1.0)
                 self._end_console_line()
-                log.info("The running process has been terminated.")
-            except psutil.NoSuchProcess:
-                # Explicitly handle the case where the process does not exist
-                log.info(
-                    "The process does not exist. It might have terminated before the kill command was issued."
-                )
-            except Exception as e:
-                # General exception handling for any other errors
-                log.info(f"Error when terminating process: {e}")
         else:
             self.process = None
             log.info("There is no running process to kill.")

@@ -1,21 +1,27 @@
 try:
-    from tkinter import filedialog, Tk
+    from tkinter import Tk, filedialog
 except ImportError:
     pass
-from easygui import msgbox, ynbox
-from typing import Mapping, Optional
-from .custom_logging import setup_logging
-from .sd_modeltype import SDModelType
-
+import json
 import os
 import re
-import gradio as gr
-import sys
-import shlex
-import json
-import math
 import shutil
+import sys
+from collections.abc import Callable, Mapping, MutableMapping
+
+import gradio as gr
 import toml
+from easygui import msgbox, ynbox
+
+from .custom_logging import setup_logging
+from .extra_args import extra_args_problem, split_extra_args
+from .redaction import (
+    is_secret_key,
+    redact_command,
+    redact_toml_text,
+    saved_value,
+)
+from .sd_modeltype import SDModelType
 
 # Set up logging
 log = setup_logging()
@@ -101,29 +107,38 @@ def get_executable_path(executable_name: str = None) -> str:
     return ""
 
 
-def calculate_max_train_steps(
-    total_steps: int,
-    train_batch_size: int,
-    gradient_accumulation_steps: int,
-    epoch: int,
-    reg_factor: int,
-):
-    return int(
-        math.ceil(
-            float(total_steps)
-            / int(train_batch_size)
-            / int(gradient_accumulation_steps)
-            * int(epoch)
-            * int(reg_factor)
+def resolve_max_train_epochs(max_train_steps, max_train_epochs, epoch) -> int:
+    """Return the ``max_train_epochs`` value to send to sd-scripts.
+
+    A user-set Max train steps or Max train epoch wins and passes through. With
+    both at 0 the Epoch field is sent as ``max_train_epochs`` so sd-scripts counts
+    the steps per epoch itself: it knows the buckets, so a step count computed
+    here from image counts stops short of the requested epochs (#2965).
+    """
+    steps = int(max_train_steps or 0)
+    epochs = int(max_train_epochs or 0)
+    if steps == 0 and epochs == 0:
+        return int(epoch or 0)
+    return epochs
+
+
+def describe_max_train(max_train_steps, max_train_epochs) -> str:
+    """One log line saying which limit sd-scripts will train to."""
+    if int(max_train_steps or 0) > 0:
+        return f"Max train steps: {max_train_steps}"
+    if int(max_train_epochs or 0) > 0:
+        return (
+            f"Max train epochs: {max_train_epochs} (sd-scripts counts the steps "
+            "per epoch, buckets included)"
         )
-    )
+    return "Max train steps: 0. sd-scripts will therefore default to 1600. Please specify a different value if required."
 
 
 def should_recommend_headless(
     headless: bool = False,
     *,
-    environ: Optional[Mapping[str, str]] = None,
-    platform: Optional[str] = None,
+    environ: Mapping[str, str] | None = None,
+    platform: str | None = None,
 ) -> bool:
     """
     Return True when starting without --headless is likely to hang on native dialogs.
@@ -242,46 +257,172 @@ def replica_device_indexes(replica_devices) -> list:
     return out
 
 
-def validate_replica_settings(
+def replica_settings_problems(
     replica_devices,
     *,
     cache_latents: bool,
     cache_text_encoder_outputs: bool,
     train_unet_only: bool,
     gpu_ids: str = "",
-) -> bool:
+) -> list[str]:
     """Checks of single-process multi-GPU (replica) LoRA training before launch."""
     if not replica_devices_value(replica_devices):
-        return True
-    ok = True
+        return []
+    problems = []
     if not cache_latents:
-        log.error(
+        problems.append(
             "Replica Devices (multi-GPU) needs Cache latents (Parameters > Basic)."
         )
-        ok = False
     if not cache_text_encoder_outputs:
-        log.error("Replica Devices (multi-GPU) needs Cache Text Encoder Outputs.")
-        ok = False
+        problems.append("Replica Devices (multi-GPU) needs Cache Text Encoder Outputs.")
     if not train_unet_only:
-        log.error(
+        problems.append(
             "Replica Devices (multi-GPU) needs UNet/DiT-only training (Network train U-Net only)."
         )
-        ok = False
     indexes = replica_device_indexes(replica_devices)
     if None in indexes:
-        log.error(
+        problems.append(
             f"Replica Devices '{replica_devices}': use GPU numbers such as 1 or cuda:1,cuda:2."
         )
-        ok = False
     visible = [g for g in str(gpu_ids or "").split(",") if g.strip()]
     if visible and indexes and None not in indexes and max(indexes) >= len(visible):
-        log.error(
+        problems.append(
             f"Accelerate launch > GPU IDs is '{gpu_ids}', which hides the replica GPU(s) "
             f"{replica_devices}. Clear GPU IDs, or list every GPU used (e.g. 0,1); "
             "replica numbers count within that list."
         )
-        ok = False
-    return ok
+    return problems
+
+
+_PROXY_VARS = (
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+)
+_LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+_REGISTRY_PROXY_VARS = {
+    "http": "HTTP_PROXY",
+    "https": "HTTPS_PROXY",
+    "all": "ALL_PROXY",
+}
+
+
+def validate_replica_settings(replica_devices, **kwargs) -> bool:
+    """Log each problem replica_settings_problems finds; True when there is none."""
+    problems = replica_settings_problems(replica_devices, **kwargs)
+    for problem in problems:
+        log.error(problem)
+    return not problems
+
+
+def _read_windows_proxy_registry() -> tuple[Mapping[str, str], str]:
+    """Return the Windows system proxies and the ProxyOverride string (empty elsewhere)."""
+    if sys.platform != "win32":
+        return {}, ""
+    import urllib.request
+    import winreg
+
+    proxies = urllib.request.getproxies_registry()
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as key:
+            override = str(winreg.QueryValueEx(key, "ProxyOverride")[0])
+    except OSError:
+        override = ""
+    return proxies, override
+
+
+def _registry_override_to_no_proxy(override: str) -> list:
+    """Translate a ProxyOverride list (';'-separated) into NO_PROXY entries.
+
+    "<local>" (hosts without a dot) is already covered by the local hosts, and a
+    wildcard such as "*.corp" becomes the suffix ".corp". Patterns NO_PROXY cannot
+    express (a "*" anywhere but the start) are dropped.
+    """
+    entries = []
+    for item in override.split(";"):
+        item = item.strip().lstrip("*")
+        if item and "*" not in item and item != "<local>":
+            entries.append(item)
+    return entries
+
+
+def ensure_local_bypasses_proxy(
+    listen: str | None = None,
+    *,
+    environ: MutableMapping[str, str] | None = None,
+    registry: Callable[[], tuple[Mapping[str, str], str]] | None = None,
+) -> Callable[[], None]:
+    """
+    Keep Gradio's own requests to the GUI's address off the HTTP proxy (#2399, #3655).
+
+    `Blocks.launch()` calls its own URL with httpx (`startup-events`), which honours
+    HTTP(S)_PROXY; without a localhost exclusion that call fails. This appends the
+    local hosts, plus a specific --listen host, to NO_PROXY/no_proxy.
+
+    A lone NO_PROXY makes urllib ignore the Windows registry proxy for the whole
+    process, and httpx ignores the registry's ProxyOverride. So with no proxy
+    variable set, the registry proxies and ProxyOverride entries are exported to
+    the environment first. With no proxy at all, nothing changes.
+
+    The edit is only needed while `launch()` starts the server. NO_PROXY cannot
+    express the registry's `<local>` rule (every host without a dot), so the
+    caller must call the returned function as soon as the startup requests are
+    done: it puts the user's own variables back, and urllib/httpx then apply the
+    registry (with `<local>`) or the user's environment themselves.
+
+    Parameters:
+        listen: The --listen host (a wildcard or local address adds nothing new).
+        environ: Environment to edit (defaults to os.environ; injectable for tests).
+        registry: Returns (proxies, ProxyOverride) of the Windows system settings
+            (defaults to the real registry on Windows; injectable for tests).
+
+    Returns:
+        A function that restores the environment variables this call changed
+        (safe to call more than once).
+    """
+    env = os.environ if environ is None else environ
+    names = (*_PROXY_VARS, "NO_PROXY", "no_proxy")
+    before = {name: env.get(name) for name in names}
+
+    def restore() -> None:
+        for name, value in before.items():
+            if value is None:
+                env.pop(name, None)
+            else:
+                env[name] = value
+
+    hosts = list(_LOCAL_HOSTS)
+    if not any(env.get(key) for key in _PROXY_VARS):
+        proxies, override = (registry or _read_windows_proxy_registry)()
+        exported = {
+            var: proxies[name]
+            for name, var in _REGISTRY_PROXY_VARS.items()
+            if proxies.get(name)
+        }
+        if not exported:
+            return restore
+        env.update(exported)
+        hosts += _registry_override_to_no_proxy(override)
+
+    if listen and listen not in ("0.0.0.0", "::", *_LOCAL_HOSTS):
+        hosts.append(listen)
+    # urllib/httpx prefer the lowercase name when both exist, so both must carry
+    # the union of the user's entries or one of them would hide the other's.
+    merged = []
+    for key in ("NO_PROXY", "no_proxy"):
+        merged += [h.strip() for h in env.get(key, "").split(",") if h.strip()]
+    merged += hosts
+    value = ",".join(dict.fromkeys(merged))
+    env["NO_PROXY"] = env["no_proxy"] = value
+    return restore
 
 
 HEADLESS_RECOMMENDATION_MESSAGE = (
@@ -530,7 +671,7 @@ def update_my_data(my_data):
                 my_data[key] = int(value)
             except ValueError:
                 # Handle the case where the string is not a valid float
-                my_data[key] = int(0)
+                my_data[key] = 0
 
     # Convert values to int if they are strings
     for key in ["lr_scheduler_num_cycles"]:
@@ -540,7 +681,7 @@ def update_my_data(my_data):
                 my_data[key] = int(value)
             except ValueError:
                 # Handle the case where the string is not a valid float
-                my_data[key] = int(1)
+                my_data[key] = 1
 
     for key in ["max_train_steps", "caption_dropout_every_n_epochs"]:
         value = my_data.get(key)
@@ -549,7 +690,7 @@ def update_my_data(my_data):
                 my_data[key] = int(value)
             except ValueError:
                 # Handle the case where the string is not a valid float
-                my_data[key] = int(0)
+                my_data[key] = 0
 
     # Convert values to int if they are strings
     for key in ["max_token_length"]:
@@ -559,7 +700,7 @@ def update_my_data(my_data):
                 my_data[key] = int(value)
             except ValueError:
                 # Handle the case where the string is not a valid float
-                my_data[key] = int(75)
+                my_data[key] = 75
 
     # Convert values to float if they are strings, correctly handling float representations
     for key in [
@@ -575,7 +716,7 @@ def update_my_data(my_data):
                 my_data[key] = float(value)
             except ValueError:
                 # Handle the case where the string is not a valid float
-                my_data[key] = float(0.0)
+                my_data[key] = 0.0
 
     # Convert values to float if they are strings, correctly handling float representations
     for key in ["lr_scheduler_power"]:
@@ -585,7 +726,7 @@ def update_my_data(my_data):
                 my_data[key] = float(value)
             except ValueError:
                 # Handle the case where the string is not a valid float
-                my_data[key] = float(1.0)
+                my_data[key] = 1.0
 
     # Update LoRA_type if it is set to LoCon
     if my_data.get("LoRA_type", "Standard") == "LoCon":
@@ -686,10 +827,17 @@ def get_file_path(
         root.wm_attributes("-topmost", 1)  # Ensure the dialog is topmost
         root.withdraw()  # Hide the root window to show only the dialog
 
+        # default_extension may be a single extension (".toml") or a
+        # space-separated list (".toml .json") when multiple file types
+        # should be selectable in the dialog; the filter pattern must list
+        # every extension or the OS dialog hides all but the first.
+        extensions = default_extension.split()
+        patterns = " ".join(f"*{ext}" for ext in extensions)
+
         # Open the file dialog and capture the selected file path
         file_path = filedialog.askopenfilename(
-            filetypes=((extension_name, f"*{default_extension}"), ("All files", "*.*")),
-            defaultextension=default_extension,
+            filetypes=((extension_name, patterns), ("All files", "*.*")),
+            defaultextension=extensions[0],
             initialfile=initial_file,
             initialdir=initial_dir,
         )
@@ -760,7 +908,7 @@ def get_any_file_path(file_path: str = "") -> str:
             if not file_path:
                 file_path = current_file_path
     except KeyError as e:
-        raise EnvironmentError(f"Failed to access environment variables: {e}")
+        raise OSError(f"Failed to access environment variables: {e}")
 
     # Return the selected or fallback file path
     return file_path
@@ -1054,7 +1202,7 @@ def find_replace(
             f"No files with extension {caption_file_ext} were found in {folder_path}..."
         )
         log.warning(
-            "No files with extension {caption_file_ext} were found in {folder_path}..."
+            f"No files with extension {caption_file_ext} were found in {folder_path}..."
         )
         # Exit the function early
         return
@@ -1317,6 +1465,24 @@ def set_pretrained_model_name_or_path_input(
 ###
 
 
+def list_presets(path):
+    """The preset names in `path`: every `*.json` there, then the ones in its
+    `user_presets` folder (as `user_presets/<name>`), without the extension."""
+    json_files = [
+        os.path.splitext(file)[0]
+        for file in sorted(os.listdir(path))
+        if file.endswith(".json")
+    ]
+    user_presets_path = os.path.join(path, "user_presets")
+    if os.path.isdir(user_presets_path):
+        json_files += [
+            os.path.join("user_presets", os.path.splitext(file)[0])
+            for file in sorted(os.listdir(user_presets_path))
+            if file.endswith(".json")
+        ]
+    return json_files
+
+
 def resolve_lr_warmup_steps(lr_warmup, lr_warmup_steps):
     """Resolve effective lr_warmup_steps from percent and absolute override.
 
@@ -1325,7 +1491,9 @@ def resolve_lr_warmup_steps(lr_warmup, lr_warmup_steps):
     not raise TypeError (GH #3455).
 
     Precedence matches historical train_model behavior:
-    1. If absolute override > 0, use int(override); warn if percent also set.
+    1. If absolute override > 0, use int(override), or the float itself below 1
+       (a ratio of the train steps, as sd-scripts reads it); warn if percent
+       also set.
     2. Else if percent != 0, return percent / 100 (fraction of total steps).
     3. Else return 0.
 
@@ -1349,7 +1517,9 @@ def resolve_lr_warmup_steps(lr_warmup, lr_warmup_steps):
     steps = _as_float(lr_warmup_steps)
 
     if steps > 0:
-        resolved = int(steps)
+        # Below 1 it is a ratio of the train steps (sd-scripts int_or_float):
+        # int() would turn 0.1 into 0 warmup steps.
+        resolved = steps if steps < 1 else int(steps)
         if warmup > 0:
             log.warning(
                 "Both lr_warmup and lr_warmup_steps are set. "
@@ -1472,9 +1642,7 @@ def run_cmd_advanced_training(run_cmd: list = [], **kwargs):
              command and additional parameters and flags tailored to the user's specifications for the training process
     """
     if "additional_parameters" in kwargs and kwargs["additional_parameters"] != "":
-        additional_parameters = kwargs["additional_parameters"].replace('"', "")
-        for arg in additional_parameters.split():
-            run_cmd.append(shlex.quote(arg))
+        run_cmd.extend(split_extra_args(kwargs["additional_parameters"]))
 
     if "max_data_loader_n_workers" in kwargs:
         max_data_loader_n_workers = kwargs.get("max_data_loader_n_workers")
@@ -1581,10 +1749,11 @@ def SaveConfigFile(
         exclusion (list): List of keys to exclude from saving. Defaults to ["file_path", "save_as", "headless", "print_only"].
     """
     # Return the values of the variables as a dictionary
+    # Secrets (HF token, wandb key, ...) are never written to a saved config.
     variables = {
-        name: value
+        name: saved_value(name, value)
         for name, value in sorted(parameters, key=lambda x: x[0])
-        if name not in exclusion
+        if name not in exclusion and not is_secret_key(name)
     }
 
     # Check if the folder path for the file_path is valid
@@ -1647,7 +1816,7 @@ def save_to_file(content):
     try:
         with open(file_path, "a", encoding="utf-8") as file:
             file.write(content + "\n")
-    except IOError as e:
+    except OSError as e:
         print(f"Error: Could not write to file - {e}")
     except OSError as e:
         print(f"Error: Could not create 'logs' directory - {e}")
@@ -1716,7 +1885,7 @@ def check_duplicate_filenames(
 
 
 def validate_file_path(file_path: str) -> bool:
-    if file_path == "":
+    if not file_path:
         return True
     msg = f"Validating {file_path} existence..."
     if not os.path.isfile(file_path):
@@ -1731,7 +1900,7 @@ def validate_folder_path(
     can_be_written_to: bool = False,
     create_if_not_exists: bool = False,
 ) -> bool:
-    if folder_path == "":
+    if not folder_path:
         return True
     msg = f"Validating {folder_path} existence{' and writability' if can_be_written_to else ''}..."
     if not os.path.isdir(folder_path):
@@ -1820,6 +1989,12 @@ def write_toml_config(path: str, data: dict, headless: bool = False) -> bool:
         return False
 
 
+def max_token_length_arg(value) -> int | None:
+    """The value for sd-scripts' --max_token_length: 75 is its default, so emit nothing."""
+    value = int(value)
+    return value if value > 75 else None
+
+
 def validate_toml_file(file_path: str) -> bool:
     if file_path == "":
         return True
@@ -1830,7 +2005,7 @@ def validate_toml_file(file_path: str) -> bool:
 
     try:
         toml.load(file_path)
-    except:
+    except Exception:
         log.error(f"{msg} FAILED: is not a valid toml file.")
         return False
     log.info(f"{msg} SUCCESS")
@@ -1886,7 +2061,7 @@ def is_file_writable(file_path: str) -> bool:
             pass
         # If the file can be opened, it is considered writable
         return True
-    except IOError as e:
+    except OSError as e:
         # If an IOError occurs, the file cannot be written to
         log.info(f"Error: {e}. File '{file_path}' is not writable.")
         return False
@@ -1897,18 +2072,28 @@ def print_command_and_toml(run_cmd, tmpfilename):
         "Here is the trainer command as a reference. It will not be executed:\n"
     )
     # Reconstruct the safe command string for display
-    command_to_run = " ".join(run_cmd)
+    command_to_run = redact_command(run_cmd)
 
     print(command_to_run)
-    print("")
+    print()
 
     log.info(f"Showing toml config file: {tmpfilename}")
-    print("")
+    print()
     with open(tmpfilename, "r", encoding="utf-8") as toml_file:
-        log.info(toml_file.read())
+        log.info(redact_toml_text(toml_file.read()))
     log.info(f"end of toml config file: {tmpfilename}")
 
     save_to_file(command_to_run)
+
+
+def validate_extra_args(boxes: dict, headless: bool = False) -> bool:
+    """True when every argument box (`{"Label": text}`) can be split into
+    arguments. An unclosed quote is shown to the user and the run must not start."""
+    msg = extra_args_problem(boxes)
+    if msg:
+        log.error(msg)
+        output_message(msg=msg, headless=headless)
+    return msg is None
 
 
 def validate_args_setting(input_string):
@@ -1916,7 +2101,9 @@ def validate_args_setting(input_string):
     # - Empty string is valid
     # - Single or multiple key/value pairs with exactly one space between pairs
     # - No spaces around '=' and no spaces within keys or values
-    pattern = r"^(\S+=\S+)( \S+=\S+)*$|^$"
+    # - Keys cannot contain '=' (the first '=' splits key from value); this keeps
+    #   the pattern unambiguous so it cannot backtrack exponentially (ReDoS).
+    pattern = r"^([^\s=]+=\S+)( [^\s=]+=\S+)*$|^$"
     if re.match(pattern, input_string):
         return True
     else:
@@ -1933,10 +2120,26 @@ def setup_environment():
         rf"{scriptdir}{os.pathsep}{scriptdir}/sd-scripts{os.pathsep}{env.get('PYTHONPATH', '')}"
     )
     env["TF_ENABLE_ONEDNN_OPTS"] = "0"
-    # Suppress TensorFlow C++ INFO (oneDNN notices) in training/caption subprocesses.
+    # Quiet TensorFlow C++ INFO (oneDNN notices) if TF is installed (WD14 Keras path).
     env.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
     if os.name == "nt":
         env["XFORMERS_FORCE_DISABLE_TRITON"] = "1"
+        # Windows torch builds without libuv fail the distributed store setup
+        # ("use_libuv was requested but PyTorch was built without libuv", #3295).
+        env.setdefault("USE_LIBUV", "0")
+        # The trainers print Japanese messages; with stdout piped, Windows Python falls back
+        # to the ANSI code page and dies with UnicodeEncodeError (gui-uv.bat sets this only
+        # for the GUI itself, #3598).
+        env.setdefault("PYTHONUTF8", "1")
 
     return env
+
+
+def warn_zero_ratio_loras(models, ratios, names="ABCD"):
+    """Log a warning for each selected LoRA whose merge ratio is 0 (it adds nothing)."""
+    for name, model, ratio in zip(names, models, ratios):
+        if model and ratio == 0:
+            log.warning(
+                f"LoRA {name} is selected but its merge ratio is 0: it will have no effect."
+            )
