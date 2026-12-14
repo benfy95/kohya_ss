@@ -17,21 +17,22 @@ from unittest.mock import MagicMock, patch
 import gradio as gr
 
 from kohya_gui import class_command_executor as ce
+from kohya_gui import command_runner as cr
 
 
 class TestTailLines(unittest.TestCase):
     def test_returns_last_n_lines(self):
         text = "\n".join(f"line{i}" for i in range(10))
-        self.assertEqual(ce.tail_lines(text, max_lines=3), "line7\nline8\nline9")
+        self.assertEqual(cr.tail_lines(text, max_lines=3), "line7\nline8\nline9")
 
     def test_short_text_unchanged(self):
-        self.assertEqual(ce.tail_lines("a\nb", max_lines=10), "a\nb")
+        self.assertEqual(cr.tail_lines("a\nb", max_lines=10), "a\nb")
 
     def test_empty(self):
-        self.assertEqual(ce.tail_lines("", max_lines=5), "")
+        self.assertEqual(cr.tail_lines("", max_lines=5), "")
 
     def test_none_safe(self):
-        self.assertEqual(ce.tail_lines(None, max_lines=5), "")
+        self.assertEqual(cr.tail_lines(None, max_lines=5), "")
 
 
 class TestDrainStreamToBuffer(unittest.TestCase):
@@ -39,7 +40,7 @@ class TestDrainStreamToBuffer(unittest.TestCase):
         stream = io.BytesIO(b"a\nb\nc\nd\n")
         buf = collections.deque(maxlen=2)
         dest = io.StringIO(newline="")
-        ce.drain_stream_to_buffer(stream, buf, dest=dest)
+        cr.drain_stream_to_buffer(stream, buf, dest=dest)
         self.assertEqual(list(buf), ["c", "d"])
         self.assertEqual(dest.getvalue(), "a\nb\nc\nd\n")
 
@@ -53,7 +54,7 @@ class TestDrainStreamToBuffer(unittest.TestCase):
         stream = io.BufferedReader(io.BytesIO(raw))
         buf = collections.deque(maxlen=10)
         dest = io.StringIO()
-        ce.drain_stream_to_buffer(stream, buf, dest=dest, chunk_size=7)
+        cr.drain_stream_to_buffer(stream, buf, dest=dest, chunk_size=7)
         self.assertEqual(dest.getvalue(), raw.decode())
         self.assertEqual(list(buf), ["INFO 学習開始", "100%|###", "done"])
 
@@ -66,7 +67,7 @@ class TestConsoleEnvForChild(unittest.TestCase):
             def isatty(self):
                 return True
 
-        env = ce.console_env_for_child({"COLUMNS": "200"}, console=FakeTTY())
+        env = cr.console_env_for_child({"COLUMNS": "200"}, console=FakeTTY())
         self.assertEqual(env["FORCE_COLOR"], "1")
         self.assertEqual(env["COLUMNS"], "200")  # user value kept
 
@@ -74,7 +75,7 @@ class TestConsoleEnvForChild(unittest.TestCase):
         import io
 
         env = {"A": "1"}
-        self.assertIs(ce.console_env_for_child(env, console=io.StringIO()), env)
+        self.assertIs(cr.console_env_for_child(env, console=io.StringIO()), env)
 
 
 class TestDrainCarriageReturns(unittest.TestCase):
@@ -83,7 +84,7 @@ class TestDrainCarriageReturns(unittest.TestCase):
         stream = io.BytesIO(b"\rsteps 0/3\rsteps 1/3\rsteps 2/3\ndone\r\n")
         buf = collections.deque(maxlen=10)
         dest = io.StringIO(newline="")
-        ce.drain_stream_to_buffer(stream, buf, dest=dest)
+        cr.drain_stream_to_buffer(stream, buf, dest=dest)
         self.assertEqual(dest.getvalue(), "\rsteps 0/3\rsteps 1/3\rsteps 2/3\ndone\r\n")
         self.assertEqual(list(buf), ["steps 2/3", "done"])
 
@@ -98,7 +99,7 @@ class TestDrainCarriageReturns(unittest.TestCase):
         stream = SmallChunks(frames + b"\n")
         buf = collections.deque(maxlen=10)
         start = time.monotonic()
-        ce.drain_stream_to_buffer(stream, buf, dest=io.StringIO(newline=""))
+        cr.drain_stream_to_buffer(stream, buf, dest=io.StringIO(newline=""))
         self.assertLess(time.monotonic() - start, 1.0)
         self.assertEqual(list(buf), ["step 49999/50000"])
 
@@ -110,13 +111,13 @@ class TestDrainCarriageReturns(unittest.TestCase):
                 return self.parts.pop(0) if self.parts else b""
 
         buf = collections.deque(maxlen=10)
-        ce.drain_stream_to_buffer(Chunks(), buf)
+        cr.drain_stream_to_buffer(Chunks(), buf)
         self.assertEqual(list(buf), ["frame 2", "next"])
 
     def test_unterminated_last_line_is_kept(self):
         stream = io.BytesIO(b"a\nPartial")
         buf = collections.deque(maxlen=10)
-        ce.drain_stream_to_buffer(stream, buf)
+        cr.drain_stream_to_buffer(stream, buf)
         self.assertEqual(list(buf), ["a", "Partial"])
 
     def test_multibyte_char_split_across_reads_is_decoded(self):
@@ -127,7 +128,7 @@ class TestDrainCarriageReturns(unittest.TestCase):
         stream = OneByteAtATime("\u2588 bar\n".encode("utf-8"))
         buf = collections.deque(maxlen=10)
         dest = io.StringIO(newline="")
-        ce.drain_stream_to_buffer(stream, buf, dest=dest)
+        cr.drain_stream_to_buffer(stream, buf, dest=dest)
         self.assertEqual(dest.getvalue(), "\u2588 bar\n")
         self.assertEqual(list(buf), ["\u2588 bar"])
 
@@ -136,7 +137,7 @@ class TestDrainCarriageReturns(unittest.TestCase):
         stream = io.BytesIO("\u2588\nnext\n".encode("utf-8"))
         buf = collections.deque(maxlen=10)
         dest = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", newline="")
-        ce.drain_stream_to_buffer(stream, buf, dest=dest)
+        cr.drain_stream_to_buffer(stream, buf, dest=dest)
         self.assertEqual(list(buf), ["\u2588", "next"])
 
 
@@ -152,7 +153,7 @@ class TestExecuteCommandTee(unittest.TestCase):
         with gr.Blocks():
             executor = ce.CommandExecutor(headless=True)
         out = io.StringIO(newline="")
-        with patch.object(sys, "stdout", out), patch.object(ce, "log"):
+        with patch.object(sys, "stdout", out), patch.object(cr, "log"):
             executor.execute_command([sys.executable, "-c", code])
             executor.process.wait(timeout=30)
             executor._join_tee(timeout=10)
@@ -168,28 +169,28 @@ class TestReadLogTail(unittest.TestCase):
             path = os.path.join(tmp, "setup.log")
             with open(path, "w", encoding="utf-8") as f:
                 f.write("\n".join(f"L{i}" for i in range(20)) + "\n")
-            tail = ce.read_log_tail(path, max_lines=3)
+            tail = cr.read_log_tail(path, max_lines=3)
             self.assertEqual(tail, "L17\nL18\nL19")
 
     def test_missing_file_returns_empty(self):
-        self.assertEqual(ce.read_log_tail("/no/such/setup.log"), "")
+        self.assertEqual(cr.read_log_tail("/no/such/setup.log"), "")
 
 
 class TestSummarizeTrainingEnd(unittest.TestCase):
     def test_success_exit_zero(self):
-        level, msg = ce.summarize_training_end(0, user_stopped=False, log_tail="")
+        level, msg = cr.summarize_training_end(0, user_stopped=False, log_tail="")
         self.assertEqual(level, "info")
         self.assertIn("success", msg.lower())
         self.assertNotIn("failed", msg.lower())
 
     def test_failure_includes_exit_code(self):
-        level, msg = ce.summarize_training_end(1, user_stopped=False, log_tail="")
+        level, msg = cr.summarize_training_end(1, user_stopped=False, log_tail="")
         self.assertEqual(level, "error")
         self.assertIn("1", msg)
         self.assertIn("fail", msg.lower())
 
     def test_failure_includes_log_tail(self):
-        level, msg = ce.summarize_training_end(
+        level, msg = cr.summarize_training_end(
             2, user_stopped=False, log_tail="RuntimeError: boom"
         )
         self.assertEqual(level, "error")
@@ -198,7 +199,7 @@ class TestSummarizeTrainingEnd(unittest.TestCase):
 
     def test_user_stop_is_cancelled_not_failed(self):
         # Kill often yields non-zero; must not look like a training failure.
-        level, msg = ce.summarize_training_end(
+        level, msg = cr.summarize_training_end(
             1, user_stopped=True, log_tail="whatever"
         )
         self.assertEqual(level, "info")
@@ -206,7 +207,7 @@ class TestSummarizeTrainingEnd(unittest.TestCase):
         self.assertNotIn("failed", msg.lower())
 
     def test_none_returncode_generic_end(self):
-        level, msg = ce.summarize_training_end(None, user_stopped=False, log_tail="")
+        level, msg = cr.summarize_training_end(None, user_stopped=False, log_tail="")
         self.assertEqual(level, "info")
         self.assertIn("ended", msg.lower())
 
@@ -226,8 +227,7 @@ class TestWaitForTrainingToEnd(unittest.TestCase):
         with (
             patch.object(ce, "log") as mock_log,
             patch.object(ce, "_spawn_failure_popup") as mock_msg,
-            patch.object(ce, "read_log_tail", return_value="Traceback: OOM"),
-            patch.object(ce.time, "sleep"),
+            patch.object(cr, "read_log_tail", return_value="Traceback: OOM"),
         ):
             start_btn, stop_btn = executor.wait_for_training_to_end()
 
@@ -264,7 +264,6 @@ class TestWaitForTrainingToEnd(unittest.TestCase):
         with (
             patch.object(ce, "log") as mock_log,
             patch.object(ce, "_spawn_failure_popup") as mock_msg,
-            patch.object(ce.time, "sleep"),
         ):
             executor.wait_for_training_to_end()
 
@@ -285,8 +284,7 @@ class TestWaitForTrainingToEnd(unittest.TestCase):
 
         with (
             patch.object(ce, "log") as mock_log,
-            patch.object(ce, "_spawn_failure_popup") as mock_msg,
-            patch.object(ce.time, "sleep"),
+            patch.object(ce, "_spawn_failure_popup"),
         ):
             executor.wait_for_training_to_end()
 
@@ -306,7 +304,7 @@ class TestWaitForTrainingToEnd(unittest.TestCase):
 
         parent = MagicMock()
         parent.children.return_value = []
-        with patch.object(ce.psutil, "Process", return_value=parent):
+        with patch.object(cr.psutil, "Process", return_value=parent):
             executor.kill_command()
 
         self.assertTrue(executor._stopped_by_user)
@@ -318,7 +316,7 @@ class TestWaitForTrainingToEnd(unittest.TestCase):
         proc.returncode = 0
         executor.process = proc
 
-        with patch.object(ce, "log"), patch.object(ce.time, "sleep"):
+        with patch.object(ce, "log"):
             start_btn, stop_btn = executor.wait_for_training_to_end()
 
         self.assertTrue(start_btn.visible)
@@ -341,8 +339,7 @@ class TestWaitForTrainingToEnd(unittest.TestCase):
             patch.object(ce, "log"),
             patch.object(ce.gr, "Warning") as mock_warning,
             patch.object(ce, "_spawn_failure_popup", return_value=popup) as spawn,
-            patch.object(ce, "read_log_tail", return_value=""),
-            patch.object(ce.time, "sleep"),
+            patch.object(cr, "read_log_tail", return_value=""),
         ):
             start_btn, stop_btn = executor.wait_for_training_to_end()
 
@@ -404,7 +401,6 @@ class TestWaitForTrainingToEnd(unittest.TestCase):
             patch.object(ce.gr, "Warning"),
             patch.object(ce, "_spawn_failure_popup"),
             patch.object(executor, "_collect_log_tail", side_effect=start_new_training),
-            patch.object(ce.time, "sleep"),
         ):
             start_btn, stop_btn = executor.wait_for_training_to_end()
 
@@ -422,8 +418,7 @@ class TestWaitForTrainingToEnd(unittest.TestCase):
             patch.object(ce, "log") as mock_log,
             patch.object(ce.gr, "Warning"),
             patch.object(ce, "_spawn_failure_popup"),
-            patch.object(ce, "read_log_tail", return_value=""),
-            patch.object(ce.time, "sleep"),
+            patch.object(cr, "read_log_tail", return_value=""),
         ):
             executor.wait_for_training_to_end()
             start_btn, stop_btn = executor.wait_for_training_to_end()
@@ -435,7 +430,7 @@ class TestWaitForTrainingToEnd(unittest.TestCase):
     def test_collect_log_tail_prefers_process_buffer(self):
         executor = self._make_executor(headless=True)
         executor._output_lines.append("CUDA out of memory")
-        with patch.object(ce, "read_log_tail") as mock_read:
+        with patch.object(cr, "read_log_tail") as mock_read:
             tail = executor._collect_log_tail()
         self.assertEqual(tail, "CUDA out of memory")
         mock_read.assert_not_called()

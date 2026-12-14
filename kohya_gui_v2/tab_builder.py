@@ -12,32 +12,27 @@ save/open/train never misalign values.
 from __future__ import annotations
 
 import contextlib
+from dataclasses import replace
+from datetime import datetime
 import html
 import json
 import os
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from datetime import datetime
 
 import gradio as gr
-import toml
 
 from kohya_gui.class_command_executor import CommandExecutor
-from kohya_gui.class_sample_images import create_prompt_file
 from kohya_gui.common_gui import (
     get_any_file_path,
     get_file_path,
     get_folder_path,
     get_saveasfile_path,
     print_command_and_toml,
-    require_writable_directory,
     setup_environment,
-    validate_folder_path,
-    verify_image_folder_pattern,
 )
 from kohya_gui.custom_logging import setup_logging
-from kohya_gui.extra_args import extra_args_problem, split_extra_args
 from kohya_gui.redaction import is_secret_key, redact_command
 
 from .aids import (
@@ -53,7 +48,7 @@ from .aids import (
 from .arch_suggestion import suggestion_notice
 from .builder import build_components, initial_value
 from .config_defaults import config_defaults
-from .config_io import build_run_config, load_config, save_config
+from .config_io import load_config, save_config
 from .controls import BIG_RANK_FIELDS, slider_maximum
 from .essentials import ESSENTIALS, ESSENTIALS_SECTION
 from .fields import FieldRegistry, FieldSpec, Widget
@@ -70,8 +65,11 @@ from .classic_export import (
     write_classic_config,
 )
 from .legacy_import import import_json, keys_worth_naming
-from .registry import SD_SCRIPTS_BACKEND
+from .queue_tab import add_to_queue, training_queue
 from .row_packing import pack_rows, sort_specs_for_rows
+from .run_preparation import PreparedRun, RunNotReady, prepare_run
+from .sample_images import build_make_sample_images, prepare_sample_run
+from .training_queue import TrainingQueue
 from .visibility import (
     field_visibility,
     group_visibility,
@@ -82,127 +80,22 @@ from .visibility import (
 
 log = setup_logging()
 
-
-def _accelerate_launch_flags(values: dict) -> list:
-    """Build the `accelerate launch [flags] <script>` flags that must sit
-    ahead of the script path -- these are launcher-level options consumed by
-    `accelerate` itself, not by any sd-scripts trainer, so they never belong
-    in the --config_file TOML. Ported field-for-field from
-    kohya_gui/class_accelerate_launch.py::AccelerateLaunch.run_cmd.
-    """
-    flags: list = []
-    dynamo_backend = values.get("dynamo_backend")
-    if dynamo_backend:
-        flags += ["--dynamo_backend", dynamo_backend]
-
-    dynamo_mode = values.get("dynamo_mode")
-    if dynamo_mode:
-        flags += ["--dynamo_mode", dynamo_mode]
-
-    if values.get("dynamo_use_fullgraph"):
-        flags.append("--dynamo_use_fullgraph")
-
-    if values.get("dynamo_use_dynamic"):
-        flags.append("--dynamo_use_dynamic")
-
-    flags += split_extra_args(values.get("extra_accelerate_launch_args"))
-
-    gpu_ids = values.get("gpu_ids") or ""
-    if gpu_ids:
-        flags += ["--gpu_ids", gpu_ids]
-
-    main_process_port = int(values.get("main_process_port") or 0)
-    if main_process_port > 0:
-        flags += ["--main_process_port", str(main_process_port)]
-
-    mixed_precision = values.get("mixed_precision")
-    if mixed_precision:
-        flags += ["--mixed_precision", mixed_precision]
-
-    if values.get("multi_gpu"):
-        flags.append("--multi_gpu")
-
-    num_processes = int(values.get("num_processes") or 0)
-    if num_processes > 0:
-        flags += ["--num_processes", str(num_processes)]
-
-    num_machines = int(values.get("num_machines") or 0)
-    if num_machines > 0:
-        flags += ["--num_machines", str(num_machines)]
-
-    num_cpu_threads_per_process = int(values.get("num_cpu_threads_per_process") or 0)
-    if num_cpu_threads_per_process > 0:
-        flags += ["--num_cpu_threads_per_process", str(num_cpu_threads_per_process)]
-
-    return flags
+# Tabs that can make sample images from a trained LoRA (tools/sample_images.py).
+MAKE_SAMPLES_TYPES = ("lora",)
 
 
-def check_run_directories(values: dict, headless: bool) -> bool:
-    """Same pre-run directory checks as the v1 tabs: the logging dir must be
-    writable (created when missing) and the output dir required and writable."""
-    logging_dir = values.get("logging_dir")
-    if logging_dir and not validate_folder_path(
-        logging_dir, can_be_written_to=True, create_if_not_exists=True
-    ):
-        return False
-    return require_writable_directory(values.get("output_dir"), headless=headless)
+def classic_json_writer(form_values: dict, arch_key: str, base: dict | None):
+    """A run's on_start hook (benfy95 build, see classic_export.py): as the
+    classic GUI's Start, save `<output name>_<date>.json` in the output folder,
+    so the run's settings open in both GUIs."""
 
+    def write(prepared: PreparedRun) -> None:
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        json_path = os.path.join(prepared.config_dir, f"{prepared.name}_{ts}.json")
+        write_classic_config(json_path, classic_config(form_values, arch_key, base))
+        log.info(f"Saved the classic GUI config {json_path}")
 
-def with_prompt_file(run_config: dict, output_dir: str) -> dict:
-    """`run_config` with its `sample_prompts` text written to
-    `<output_dir>/sample/prompt.txt` and replaced by that path: the widget holds
-    the prompts themselves, the trainer wants a file. This is the one place the
-    file is written, as v1 does when it builds its TOML; Save and re-deriving
-    leave the widget's text alone."""
-    prompts = run_config.get("sample_prompts")
-    # An opened run TOML holds the path of the prompt file it wrote: keep it, as
-    # writing the path as prompt text would overwrite the prompts in that file.
-    if not prompts or os.path.isfile(str(prompts).strip()):
-        return run_config
-    path = create_prompt_file(run_config["sample_prompts"], output_dir)
-    return {**run_config, "sample_prompts": path}
-
-
-def write_run_toml(run_config: dict, output_dir: str, training_type: str) -> str:
-    """Write the run config (real values, secrets included: the trainer reads
-    it) into the output dir and return its path. Never print this file as is;
-    use `print_command_and_toml`, which redacts secrets."""
-    run_config = with_prompt_file(run_config, output_dir)
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    toml_path = os.path.join(output_dir, f"config_{training_type}_v2-{ts}.toml")
-    with open(toml_path, "w", encoding="utf-8") as f:
-        toml.dump(run_config, f)
-    return toml_path
-
-
-def missing_required_fields(registry: FieldRegistry, values: dict) -> list[str]:
-    """Labels of the fields that are always required for a real run but
-    silently default to "" when a user clicks Train/Print without ever loading
-    a preset (fresh page, or Save-as/New-tab with a blank form). Their absence
-    doesn't fail fast in v2 -- it surfaces as an opaque traceback from deep
-    inside sd-scripts (e.g. dreambooth_dataset.py's `assert resolution is not
-    None`) or, worse, a silently-wrong run (blank output_dir falling back to
-    the OS temp dir). Only check fields the registry actually declares, since
-    not every training type uses all of them (e.g. LeCo has no
-    resolution/train_data_dir).
-
-    A dataset config names the image folders itself (and Anima LLLite's derive
-    clears `train_data_dir` when one is set), so it satisfies the image folder.
-    """
-    checks = (
-        ("pretrained_model_name_or_path", "Pretrained model name or path"),
-        ("train_data_dir", "Image folder"),
-        ("resolution", "Resolution"),
-        ("output_dir", "Output directory"),
-    )
-    field_names = {spec.name for spec in registry}
-    missing = []
-    for name, label in checks:
-        if name == "train_data_dir" and values.get("dataset_config"):
-            continue
-        if name in field_names and not str(values.get(name) or "").strip():
-            missing.append(label)
-    return missing
+    return write
 
 
 def strip_path_values(values: dict) -> dict:
@@ -215,26 +108,6 @@ def strip_path_values(values: dict) -> dict:
         )
         for name, value in values.items()
     }
-
-
-# v1 checks the N_name layout of the image folders before these tabs train.
-IMAGE_FOLDER_TRAINING_TYPES = ("lora", "dreambooth", "textual_inversion")
-
-
-def image_folder_layout_ok(values: dict, training_type: str) -> bool:
-    """v1's pre-train check (0ca7e6d7, GH #3374): without a dataset config,
-    the image and regularisation folders must be the parent of `N_name`
-    folders, or sd-scripts only says "No data found". The reason is logged
-    by `verify_image_folder_pattern`; the caller tells the person."""
-    if training_type not in IMAGE_FOLDER_TRAINING_TYPES or values.get("dataset_config"):
-        return True
-    return all(
-        verify_image_folder_pattern(values.get(name), headless=True, label=label)
-        for name, label in (
-            ("train_data_dir", "Image folder"),
-            ("reg_data_dir", "Regularisation folder"),
-        )
-    )
 
 
 def input_set_updates(
@@ -435,6 +308,7 @@ def build_training_tab(
     start_problems: Callable[[dict, str], list] | None = None,
     on_finish: Callable[[dict, str], Callable | None] | None = None,
     classic_json: bool = False,
+    queue: TrainingQueue = training_queue,
 ):
     """Build one full training tab. Returns (architecture, ordered_names, ordered_components).
 
@@ -451,6 +325,8 @@ def build_training_tab(
     ``classic_json``: offer "Also save a classic GUI .json" (benfy95 build,
     LoRA tab, see classic_export.py): Save and each Start also write the form
     as a classic config, so one file opens in both GUIs.
+
+    ``queue``: where Add to queue puts a run; Start training waits for it.
     """
 
     with gr.Column(elem_classes=["v2-training-tab"]):
@@ -698,6 +574,17 @@ def build_training_tab(
                 ) as dataset_prep:
                     pass
 
+            if section == "samples" and training_type in MAKE_SAMPLES_TYPES:
+                # Right after Samples, closed. Its buttons take the whole form,
+                # which is not built yet: the accordion is made here, filled below.
+                with gr.Accordion(
+                    "Make sample images",
+                    open=False,
+                    elem_classes=["v2-section", "v2-section-make-samples"],
+                    elem_id=f"v2_{training_type}_make_samples",
+                ) as make_samples:
+                    pass
+
         if training_type in DATASET_PREPARATION_TYPES:
             with dataset_prep:
                 build_dataset_preparation(training_type, components, headless, config)
@@ -719,6 +606,7 @@ def build_training_tab(
         # reach however far down the page the person is.
         with gr.Row(elem_classes=["v2-action-bar"]):
             executor = CommandExecutor(headless=headless)
+            button_add_to_queue = gr.Button("Add to queue")
             button_print = gr.Button("Print training command")
             button_save_config = gr.Button("Save config")
         if training_type in TENSORBOARD_TYPES:
@@ -947,96 +835,79 @@ def build_training_tab(
             + [gr.Dropdown(value=arch_key), arch_key, classic_base_for(path)]
         )
 
-    def do_train(arch_key, print_only, *args):
-        # The form, then (the page only) the classic .json box and base.
-        component_values = args[: len(ordered_components)]
-        also_json, base = (list(args[len(ordered_components) :]) + [False, None])[:2]
+    def prepare_or_warn(
+        arch_key, component_values, also_json=False, base=None
+    ) -> PreparedRun | None:
+        """The run the form describes, or None after telling the person why not."""
         values = _build_values(arch_key, *component_values)
-        missing = missing_required_fields(registry, values)
-        if missing:
-            gr.Warning(
-                "Cannot start training -- missing required field(s): "
-                + ", ".join(missing)
-                + ". Did you forget to open a config file (Open button) before training?"
+        try:
+            prepared = prepare_run(
+                registry,
+                values,
+                arch_key=arch_key,
+                training_type=training_type,
+                arch_scripts=arch_scripts,
+                required_cli_fields=required_cli_fields,
+                headless=headless,
             )
-            return gr.Button(), gr.Button(), gr.Textbox()
-        if not image_folder_layout_ok(values, training_type):
-            gr.Warning(
-                "Image folder layout: it must be the parent of folders named "
-                "<repeats>_<name> (e.g. 10_my_concept). See "
-                "docs/image_folder_structure.md; the log lists what was found."
-            )
-            return gr.Button(), gr.Button(), gr.Textbox()
+        except RunNotReady as problem:
+            if problem.message:
+                gr.Warning(problem.message)
+            return None
         problems = start_problems(values, arch_key) if start_problems else []
         if problems:
             for problem in problems:
                 log.error(problem)
             gr.Warning("Cannot start training: " + " ".join(problems))
-            return gr.Button(), gr.Button(), gr.Textbox()
-        problem = extra_args_problem(
-            {
-                "Additional parameters": values.get("additional_parameters"),
-                "Extra accelerate launch arguments": values.get(
-                    "extra_accelerate_launch_args"
-                ),
-            }
-        )
-        if problem:
-            gr.Warning(problem)
-            return gr.Button(), gr.Button(), gr.Textbox()
-        run_config = build_run_config(
-            registry,
-            values,
-            arch_key=arch_key,
-            training_type=training_type,
-            zero_survives_false=training_type in ("dreambooth", "finetune"),
+            return None
+        return replace(
+            prepared,
+            on_start=(
+                classic_json_writer(_form_values(*component_values), arch_key, base)
+                if classic_json and also_json
+                else None
+            ),
+            on_finish=on_finish(values, arch_key) if on_finish else None,
         )
 
-        if not check_run_directories(values, headless):
-            return gr.Button(), gr.Button(), gr.Textbox()
-        toml_path = write_run_toml(run_config, values["output_dir"], training_type)
+    def _split_page_args(args):
+        """The form, then (the page only) the classic .json box and base."""
+        component_values = args[: len(ordered_components)]
+        also_json, base = (list(args[len(ordered_components) :]) + [False, None])[:2]
+        return component_values, also_json, base
 
-        script = arch_scripts.get(arch_key, next(iter(arch_scripts.values())))
-        run_cmd = (
-            list(SD_SCRIPTS_BACKEND.launcher)
-            + _accelerate_launch_flags(values)
-            + [os.path.join(SD_SCRIPTS_BACKEND.script_root, script)]
-        )
-        # Some trainers declare required=True CLI args that argparse enforces
-        # before --config_file is read (e.g. LeCo --prompts_file).
-        if required_cli_fields:
-            for field_name in required_cli_fields:
-                value = run_config.get(field_name) or values.get(field_name)
-                if value:
-                    run_cmd += [f"--{field_name}", str(value)]
-        run_cmd += [
-            SD_SCRIPTS_BACKEND.config_file_flag,
-            toml_path,
-        ]
-        # Last, so they win over the TOML, as in v1.
-        run_cmd += split_extra_args(values.get("additional_parameters"))
+    def do_add_to_queue(arch_key, *args):
+        prepared = prepare_or_warn(arch_key, *_split_page_args(args))
+        if prepared is not None:
+            add_to_queue(queue, prepared)
+
+    def do_train(arch_key, print_only, *args):
+        prepared = prepare_or_warn(arch_key, *_split_page_args(args))
+        if prepared is None:
+            return gr.Button(), gr.Button(), gr.Textbox()
 
         if print_only:
             # Console and logs/print_command.txt, secrets redacted, as in v1.
-            print_command_and_toml(run_cmd, toml_path)
-            gr.Info(html.escape(redact_command(run_cmd), quote=False))
+            command = prepared.write()
+            print_command_and_toml(command.argv, command.toml_path)
+            gr.Info(html.escape(redact_command(command.argv), quote=False))
             return gr.Button(), gr.Button(), gr.Textbox()
 
-        if classic_json and also_json:
-            # As the classic GUI's Start: <output name>_<date>.json.
-            ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-            name = values.get("output_name") or "last"
-            json_path = os.path.join(values["output_dir"], f"{name}_{ts}.json")
-            write_classic_config(
-                json_path,
-                classic_config(_form_values(*component_values), arch_key, base),
+        def launch():
+            if prepared.on_start is not None:
+                prepared.on_start(prepared)
+            executor.execute_command(
+                run_cmd=prepared.write().argv,
+                env=setup_environment(),
+                on_finish=prepared.on_finish,
             )
-            log.info(f"Saved the classic GUI config {json_path}")
-        executor.execute_command(
-            run_cmd=run_cmd,
-            env=setup_environment(),
-            on_finish=on_finish(values, arch_key) if on_finish else None,
-        )
+
+        if not queue.launch_direct(launch):
+            gr.Warning(
+                "A queued run is running (see the Queue tab), or sample images "
+                "are being made (LoRA tab). Wait for it to end, or stop it."
+            )
+            return gr.Button(), gr.Button(), gr.Textbox()
         return (
             gr.Button(visible=False or headless),
             gr.Button(visible=True),
@@ -1104,6 +975,11 @@ def build_training_tab(
             outputs=arch_outputs,
         )
 
+    button_add_to_queue.click(
+        do_add_to_queue,
+        inputs=[architecture] + ordered_components + [also_classic_json, classic_base],
+        show_progress="hidden",
+    )
     button_print.click(
         do_train,
         inputs=[architecture, gr.Checkbox(value=True, visible=False)]
@@ -1134,5 +1010,24 @@ def build_training_tab(
         executor.kill_command,
         outputs=[executor.button_run, executor.button_stop_training],
     )
+
+    queue.watch(executor)
+
+    if training_type in MAKE_SAMPLES_TYPES:
+
+        def prepare_samples(lora_file, arch_key, *component_values):
+            return prepare_sample_run(
+                registry,
+                _build_values(arch_key, *component_values),
+                arch_key=arch_key,
+                arch_scripts=arch_scripts,
+                headless=headless,
+                lora_file=lora_file,
+            )
+
+        with make_samples:
+            build_make_sample_images(
+                [architecture] + ordered_components, prepare_samples, headless, queue
+            )
 
     return architecture, ordered_names, ordered_components

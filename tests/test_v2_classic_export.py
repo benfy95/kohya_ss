@@ -3,6 +3,7 @@ that both GUIs open, so one config file works in either."""
 
 import glob
 import json
+import time
 import os
 
 import pytest
@@ -237,6 +238,10 @@ def _classic_kwargs(source):
 def _classic_run_toml(source, out_dir):
     kwargs = build_train_model_kwargs(lora_gui.train_model, str(source))
     out_dir.mkdir(exist_ok=True)
+    # Both runs share out_dir (same path keys); the helper wants one TOML there,
+    # and two runs a second apart write two (config_lora-<stamp>.toml).
+    for old in out_dir.glob("*.toml"):
+        old.unlink()
     kwargs.update(output_dir=str(out_dir), output_name="testout")
     return run_train_model_and_load_toml(lora_gui, kwargs, output_dir=out_dir)
 
@@ -267,7 +272,8 @@ def lora_tab_fns(tmp_path, monkeypatch):
     fns = {
         getattr(f.fn, "__name__", ""): f.fn
         for f in demo.fns.values()
-        if getattr(f.fn, "__name__", "") in ("do_open", "do_save", "do_train")
+        if getattr(f.fn, "__name__", "")
+        in ("do_open", "do_save", "do_train", "do_add_to_queue")
     }
     cfg = {
         "LoRA_type": "Anima",
@@ -352,3 +358,78 @@ def test_start_saves_the_classic_json_in_the_output_folder(lora_tab_fns):
         f.unlink()
     fns["do_train"](arch, False, *form, False, base)  # box off
     assert len(started) == 1 and not list(out.glob("robin_*.json"))
+
+
+# ------------------------------------------- Add to queue (bmaltais v28.1.0)
+
+
+@pytest.fixture
+def queued(monkeypatch):
+    """The runs Add to queue hands the queue (the shared queue is left alone)."""
+    from kohya_gui_v2 import tab_builder
+
+    added = []
+    monkeypatch.setattr(tab_builder, "add_to_queue", lambda q, run: added.append(run))
+    return added
+
+
+def test_add_to_queue_keeps_the_classic_json_and_comfy_save(lora_tab_fns, queued):
+    """A queued run gets the same hooks as Start training: the classic .json
+    when it starts, Save in ComfyUI format when it ends well."""
+    fns, names, defaults, cfg, path, _ = lora_tab_fns
+    form, arch, base = _open(fns, names, defaults, path)
+    form[names.index("convert_lora_to_comfy")] = True
+    fns["do_add_to_queue"](arch, *form, True, base)
+    (run,) = queued
+    assert callable(run.on_finish)
+    run.on_start(run)
+    (saved,) = (path.parent / "out").glob("robin_*.json")
+    assert _load(saved) == {**cfg, "convert_lora_to_comfy": True}
+
+    queued.clear()
+    form[names.index("convert_lora_to_comfy")] = False
+    fns["do_add_to_queue"](arch, *form, False, base)
+    (run,) = queued
+    assert run.on_start is None and run.on_finish is None
+
+
+def test_add_to_queue_refuses_what_start_refuses(lora_tab_fns, queued):
+    fns, names, defaults, cfg, path, _ = lora_tab_fns
+    form, arch, base = _open(fns, names, defaults, path)
+    form[names.index("compile")] = True
+    form[names.index("torch_compile")] = True
+    fns["do_add_to_queue"](arch, *form, True, base)
+    assert queued == []
+
+
+def test_the_queue_runs_the_hooks(tmp_path):
+    """on_start before the run, on_finish after a good one only."""
+    import sys
+
+    from kohya_gui_v2.run_preparation import PreparedRun
+    from kohya_gui_v2.training_queue import QueueState, TrainingQueue
+
+    calls = []
+
+    def child(name, code):
+        return PreparedRun(
+            name=name,
+            training_type="lora",
+            output_dir=str(tmp_path / name),
+            config_dir=str(tmp_path),
+            run_config={},
+            launcher_args=(sys.executable, "-c", code),
+            extra_args=(),
+            on_start=lambda run: calls.append(("start", run.name)),
+            on_finish=lambda: calls.append(("finish", name)),
+        )
+
+    queue = TrainingQueue()
+    queue.add(child("good", "pass"))
+    queue.add(child("bad", "import sys; sys.exit(3)"))
+    queue.start()
+    deadline = time.monotonic() + 60
+    while queue.snapshot().state is not QueueState.OFF:
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    assert calls == [("start", "good"), ("finish", "good"), ("start", "bad")]

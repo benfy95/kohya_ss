@@ -32,13 +32,14 @@ This build keeps everything from the original GUI and updates it to the newest t
 models supported by sd-scripts can be trained from the GUI.
 
 **Two GUIs.** `gui-uv.bat` / `./gui-uv.sh` open the **classic GUI** (the default in this build, with all the
-additions below). `gui-uv-v2.bat` (or `gui-uv.bat --v2`) opens bmaltais's new **GUI v2** from v28.0.0. Both share
+additions below). `gui-uv-v2.bat` (or `gui-uv.bat --v2`) opens bmaltais's new **GUI v2** (v28.1.0). Both share
 the training runner and the LoRA tools (Post-Hoc EMA, Resize SVD method). GUI v2's LoRA tab also trains
 **MOSS-Image** (pick *moss_image* as the architecture; classic MOSS configs open there), with the classic GUI's
 *Save in ComfyUI format* and its MOSS-Image, Anima and Replica checks before a run starts. With *Also save a
-classic GUI .json* (under Open, on by default) GUI v2's Save writes `<name>.toml` and `<name>.json`, and each Start
+classic GUI .json* (in *Configuration File*, under Open, on by default) GUI v2's Save writes `<name>.toml` and `<name>.json`, and each Start
 saves `<output name>_<date>.json` like the classic GUI, so one config opens in both GUIs. Settings that only one GUI
-has (Noise offset type, the model list, v2's validation options...) are kept as they were.
+has (Noise offset type, the model list, v2's validation options...) are kept as they were. Runs from GUI v2's
+*Add to queue* get the same checks, classic `.json` and ComfyUI save as *Start training*.
 
 **torch and xformers.** This build stays on **torch 2.7.0 + xformers 0.0.30**, while bmaltais v28 moved to torch
 2.11.0 + xformers 0.0.35. On Windows only xformers 0.0.30 brings its own FlashAttention-2: 0.0.35 looks for it in
@@ -219,6 +220,7 @@ training scripts to [kohya-ss](https://github.com/kohya-ss/sd-scripts).
 - [License](#license)
 - [Change History](#change-history)
   - [Upcoming release (dev)](#upcoming-release-dev)
+  - [v28.1.0](#v2810)
   - [v28.0.0](#v2800)
   - [v27.1.0](#v2710)
   - [v27.0.0](#v2700)
@@ -521,24 +523,29 @@ This entry collects what is on the `dev` branch. The version number is set when 
 
 Nothing yet.
 
-### v28.0.0
+### v28.1.0
 
-**Read before you update**
-- **The new GUI is now the default.** `gui-uv.sh`, `gui-uv.bat` and the Docker image open it. Each tab opens on the settings you need first, you can filter settings by name, and only the settings of the chosen architecture show. See [docs/gui_v2.md](docs/gui_v2.md).
-- **The classic GUI is still there.** Add `--classic`: `gui-uv.bat --classic` or `./gui-uv.sh --classic`. If something is missing or worse in the new GUI, please open an issue.
-- **Your saved `.json` configs open in the new GUI.** It saves `.toml` files, which the classic GUI cannot open. Your `.json` files are not changed.
-- `kohya_gui_v2.py`, the start command of the preview, is gone. Use the normal start command.
-- With `--language`, fewer labels are translated than in the classic GUI, because many labels changed.
-
-**Fixed in the new GUI since the v27.1.0 preview**
-- **Save no longer overwrites a `.json` config you opened.** It writes a `.toml` next to it. In the preview, the `.json` file ended up holding TOML, which neither GUI could open (#3686). To repair such a file, change its extension to `.toml`.
-- It reads your `config.toml` defaults (#3687).
-- It has the Additional parameters box. Opening a `.json` config or preset that uses it dropped those settings (#3688).
+**New**
+- **Queue several trainings.** Every training tab of the new GUI has an **Add to queue** button, and the new Queue tab runs them one after the other. A failed run does not stop the rest. The queue lives in memory, so closing the GUI clears it (#3694).
+- **Extra resolutions.** Train the same images at several sizes: type `768, 512` in the Basic section and the new GUI writes the dataset config for you. Small images skip the sizes above them (#3696).
+- **Make sample images.** The LoRA tab of the new GUI makes the sample images of a LoRA you already trained, without training again (#3698).
+- **Florence-2 captioning.** Utilities > Captioning has a Florence-2 tab for natural-language captions, in both GUIs. The model downloads on first use (#3695).
+- **JPEG XL.** Training, captioning and the image tools read `.jxl` images (#3693).
 
 **Fixed**
-- Additional parameters and Extra accelerate launch arguments keep a quoted value together (`--name "my run"`) and keep Windows paths as typed (#3688).
-- A Weights & Biases key or Hugging Face token typed in Additional parameters is no longer saved in the config file (#3688). If you shared a config that has one, replace the key.
-- `--debug` shows debug messages again. It had no effect (#3686).
+- **Merge FLUX LoRA no longer leaves a LoRA out.** A LoRA in the ai-toolkit/PEFT format merged into a model changed nothing unless **Diffusers LoRA** was ticked, and the tab still said "Done". It now reads the format from the file, so that checkbox is gone, and it refuses a merge that cannot work (#3701).
+- The console says when the GUI is ready and which address to open. Add `--inbrowser` to open the page by itself (#3699).
+- A Windows path with `\x` in it, such as `C:\xampp\images`, no longer breaks a saved config or a training run (#3696, #3697).
+- `ipex` is gone from the Dynamo backend list: accelerate rejects it, so every training stopped at launch (#3691). Intel Arc users are not affected.
+- Docker Compose gives the container 1 GB of shared memory, which multi-GPU training and data loader workers need (#3692).
+- In the new GUI, two runs in the same folder no longer overwrite each other's sample prompts (#3694).
+- The DreamBooth step count includes `.bmp` images, and Group Images and dataset balancing no longer skip upper-case extensions such as `.JPG` (#3693).
+
+**If you start `kohya_gui.py` from your own environment**, run `uv sync` after updating: JPEG XL support adds a package. The `gui-uv` launchers and Docker install it for you.
+
+### v28.0.0
+
+See the [v28.0.0 release notes](https://github.com/bmaltais/kohya_ss/releases/tag/v28.0.0).
 
 ### v27.1.0
 
@@ -547,6 +554,18 @@ See the [v27.1.0 release notes](https://github.com/bmaltais/kohya_ss/releases/ta
 ### v27.0.0
 
 See the [v27.0.0 release notes](https://github.com/bmaltais/kohya_ss/releases/tag/v27.0.0).
+
+### benfy95 build (2026-12-14)
+
+**Changed**
+- Merged bmaltais/kohya_ss v28.1.0 (training queue, Extra resolutions, Make sample images, Florence-2
+  captioning, JPEG XL, Merge FLUX LoRA and Windows `\x` path fixes; see v28.1.0 above). It changes no torch,
+  xformers or sd-scripts version, so this build stays on torch 2.7.0 + xformers 0.0.30.
+- Queued runs (GUI v2 *Add to queue*) get this build's MOSS-Image, Anima and Replica checks, the classic GUI
+  `.json` and *Save in ComfyUI format*, like *Start training*.
+- The training console (colours, timestamps, a clean progress bar, an ANSI-free failure tail) also covers
+  queued runs and Make sample images.
+- BLIP (v1) captioning stays next to the new Florence-2 tab. Make sample images also accepts MOSS-Image LoRAs.
 
 ### benfy95 build (2026-12-13)
 

@@ -7,9 +7,9 @@ import os
 import unittest
 from pathlib import Path
 
-from kohya_gui import class_command_executor as ce
+from kohya_gui import command_runner as cr
 
-_HOOK = Path(ce._CHILD_CONSOLE_DIR) / "sitecustomize.py"
+_HOOK = Path(cr._CHILD_CONSOLE_DIR) / "sitecustomize.py"
 _spec = importlib.util.spec_from_file_location("kohya_child_console", _HOOK)
 hook = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(hook)  # KOHYA_CHILD_CONSOLE unset: installs nothing
@@ -55,12 +55,12 @@ class TestProgressAwareStream(unittest.TestCase):
 
 class TestChildEnv(unittest.TestCase):
     def test_tty_env_adds_console_fixes(self):
-        env = ce.console_env_for_child({"PYTHONPATH": "C:/x"}, console=FakeTTY())
+        env = cr.console_env_for_child({"PYTHONPATH": "C:/x"}, console=FakeTTY())
         self.assertEqual(env["PYTHONUNBUFFERED"], "1")
         self.assertEqual(env["KOHYA_CHILD_CONSOLE"], "1")
         self.assertTrue(int(env["TQDM_NCOLS"]) >= 40)
         first, rest = env["PYTHONPATH"].split(os.pathsep, 1)
-        self.assertEqual(first, ce._CHILD_CONSOLE_DIR)
+        self.assertEqual(first, cr._CHILD_CONSOLE_DIR)
         self.assertEqual(rest, "C:/x")
         self.assertTrue(_HOOK.is_file())
 
@@ -70,7 +70,7 @@ class TestConsoleLineState(unittest.TestCase):
         import collections
 
         state = {"mid_line": False}
-        ce.drain_stream_to_buffer(
+        cr.drain_stream_to_buffer(
             io.StringIO("log\n\rsteps 5%"),
             collections.deque(maxlen=5),
             dest=io.StringIO(),

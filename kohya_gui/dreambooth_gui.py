@@ -56,6 +56,7 @@ from .class_sample_images import SampleImages, create_prompt_file
 from .class_tensorboard import TensorboardManager
 
 from .custom_logging import setup_logging
+from .image_formats import is_image_file
 
 # Set up logging
 log = setup_logging()
@@ -814,11 +815,8 @@ def train_model(
                 num_images = len(
                     [
                         f
-                        for f, lower_f in (
-                            (file, file.lower())
-                            for file in os.listdir(os.path.join(train_data_dir, folder))
-                        )
-                        if lower_f.endswith((".jpg", ".jpeg", ".png", ".webp"))
+                        for f in os.listdir(os.path.join(train_data_dir, folder))
+                        if is_image_file(f)
                     ]
                 )
 
