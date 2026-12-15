@@ -168,10 +168,15 @@ def _toml_beside_json(path: str) -> str:
 
 
 def pick_open_path(path: str, headless: bool) -> str:
-    """The existing file to open; "" for none. Never a dialog when headless."""
-    if path and os.path.isfile(path):
-        return path
+    """The existing file to open; "" for none. Never a dialog when headless.
+
+    With a person at the machine Open always asks, starting next to the file in
+    the box (benfy95 build: it used to reopen that file with no dialog, so after
+    a first Open the picker never came back). Cancel opens nothing, so unsaved
+    edits stay."""
     if headless:
+        if path and os.path.isfile(path):
+            return path
         gr.Warning(
             "Headless: type the path of an existing config file to open."
             if not path
@@ -179,7 +184,10 @@ def pick_open_path(path: str, headless: bool) -> str:
         )
         return ""
     path = get_file_path(
-        path, default_extension=".toml .json", extension_name="TOML/JSON files"
+        path,
+        default_extension=".toml .json",
+        extension_name="TOML/JSON files",
+        keep_on_cancel=False,
     )
     return path if path and os.path.isfile(path) else ""
 
@@ -807,10 +815,17 @@ def build_training_tab(
 
     def load_into_form(path, notify_classic=False):
         """The form updates of the file at `path`, and its architecture. Legacy
-        keys v2 does not know are named in a warning, as for Open."""
+        keys v2 does not know are named in a warning, as for Open.
+
+        Open (`notify_classic`) loads the file whole, as the classic GUI does
+        (common_gui.loaded_field_value): a setting the file does not have gets
+        its default, so nothing from the previous config lingers (benfy95
+        build). A preset keeps the form's value for what it does not list."""
         values, arch_key, unrecognized = load_form_file(
             registry, training_type, default_arch, path
         )
+        if notify_classic:
+            values = {spec.name: spec.default for spec in registry} | values
         notice = classic_config_notice(path, values, arch_key)
         if notify_classic and notice:
             gr.Info(notice, duration=10)

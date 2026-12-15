@@ -566,6 +566,9 @@ See the [v27.0.0 release notes](https://github.com/bmaltais/kohya_ss/releases/ta
 - The training console (colours, timestamps, a clean progress bar, an ANSI-free failure tail) also covers
   queued runs and Make sample images.
 - BLIP (v1) captioning stays next to the new Florence-2 tab. Make sample images also accepts MOSS-Image LoRAs.
+- Fixed: GUI v2's Open showed the file picker only the first time (with a file in the box it reopened that file),
+  and opening a classic `.json` kept the previous config's value for every setting the file lacks. Open now
+  always asks, Cancel leaves the form alone, and a setting the file lacks gets its default, as in the classic GUI.
 
 ### benfy95 build (2026-12-13)
 

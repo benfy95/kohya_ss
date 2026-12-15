@@ -783,7 +783,10 @@ def get_dir_and_file(file_path):
 
 
 def get_file_path(
-    file_path="", default_extension=".json", extension_name="Config files"
+    file_path="",
+    default_extension=".json",
+    extension_name="Config files",
+    keep_on_cancel=True,
 ):
     """
     Opens a file dialog to select a file, allowing the user to navigate and choose a file with a specific extension.
@@ -795,6 +798,7 @@ def get_file_path(
     - file_path (str): The initial file path or an empty string by default. Used as the fallback if no file is selected.
     - default_extension (str): The default file extension (e.g., ".json") for the file dialog.
     - extension_name (str): The display name for the type of files being selected (e.g., "Config files").
+    - keep_on_cancel (bool): on Cancel, return `file_path` (True) or "" (False).
 
     Returns:
     - str: The path of the file selected by the user, or the initial `file_path` if no selection is made.
@@ -848,7 +852,7 @@ def get_file_path(
 
         # Fallback to the initial path if no selection is made
         if not file_path:
-            file_path = current_file_path
+            file_path = current_file_path if keep_on_cancel else ""
 
     # Return the selected or fallback file path
     return file_path

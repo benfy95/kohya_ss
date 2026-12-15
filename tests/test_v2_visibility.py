@@ -6,6 +6,7 @@ they are checked here directly (cheap) and, for the DOM they produce, in
 """
 
 from dataclasses import replace
+from unittest.mock import Mock, patch
 
 import gradio as gr
 import pytest
@@ -220,3 +221,32 @@ def test_save_never_writes_over_a_classic_json(tmp_path, monkeypatch, save_as):
     target.write_text("x = 1")
     assert pick(opened, save_as, headless=False) == ""
     assert str(target) in said[0]
+
+
+def test_open_shows_the_dialog_again_once_a_file_is_open(tmp_path):
+    """Regression: after a first Open the Config file box holds the opened
+    file, and a second Open reloaded it with no dialog. It now always asks,
+    starting next to that file; Cancel opens nothing (unsaved edits stay)."""
+    opened = tmp_path / "first.json"
+    opened.write_text("{}")
+    other = tmp_path / "second.json"
+    other.write_text("{}")
+    with patch.object(tab_builder, "get_file_path", return_value=str(other)) as ask:
+        assert tab_builder.pick_open_path(str(opened), headless=False) == str(other)
+    assert ask.call_args.args[0] == str(opened)  # the dialog starts there
+    assert ask.call_args.kwargs["keep_on_cancel"] is False
+    with patch.object(tab_builder, "get_file_path", return_value=""):
+        assert tab_builder.pick_open_path(str(opened), headless=False) == ""
+
+
+def test_get_file_path_can_return_nothing_on_cancel(monkeypatch, tmp_path):
+    from kohya_gui import common_gui
+
+    for var in common_gui.ENV_EXCLUSION:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(common_gui.sys, "platform", "win32")
+    monkeypatch.setattr(common_gui, "Tk", lambda: Mock())
+    monkeypatch.setattr(common_gui.filedialog, "askopenfilename", lambda **kw: "")
+    current = str(tmp_path / "a.json")
+    assert common_gui.get_file_path(current) == current  # classic: keep it
+    assert common_gui.get_file_path(current, keep_on_cancel=False) == ""
