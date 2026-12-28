@@ -6,10 +6,9 @@
 [![GitHub issues](https://img.shields.io/github/issues/bmaltais/kohya_ss)](https://github.com/bmaltais/kohya_ss/issues)
 [![Greptile: The War on Bugs](https://www.greptile.com/badge.svg)](https://www.greptile.com/?utm_source=oss_badge&utm_medium=readme&utm_campaign=greptile_for_open_source)
 
-> **This is a community build of [bmaltais/kohya_ss](https://github.com/bmaltais/kohya_ss)** that runs on the latest
-> [kohya-ss/sd-scripts](https://github.com/kohya-ss/sd-scripts) backend (**v0.13.1**) and adds
-> **[MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) LoRA training** to the GUI.
-> See [About this build](#about-this-build) for what changed and how to install it.
+> **This is a community build of [bmaltais/kohya_ss](https://github.com/bmaltais/kohya_ss)**, based on v28.2.0. It
+> follows the original and adds quality-of-life improvements and minor bug fixes, mainly for Windows.
+> See [About this build](#about-this-build) for the differences and how to install it.
 
 This is a GUI and CLI for training diffusion models.
 
@@ -21,25 +20,19 @@ Key features of this GUI include:
 *   Easy-to-use interface for setting a wide range of training parameters.
 *   Automatic generation of the command-line interface (CLI) commands required to run the training scripts.
 *   Support for LoRA, LoHa, LoKr, Dreambooth, fine-tuning, and Textual Inversion training.
-*   Support for a wide range of base models: Stable Diffusion 1.5/2.x, SDXL, SD3, Flux.1, Lumina Image 2.0, Anima, HunyuanImage-2.1, and **MOSS-Image** (LoRA).
+*   Support for a wide range of base models: Stable Diffusion 1.5/2.x, SDXL, SD3, Flux.1, Lumina Image 2.0, Anima, HunyuanImage-2.1, and MOSS-Image (LoRA).
 *   LECO (concept erasure/editing) training.
 
 Windows and Linux (NVIDIA CUDA, AMD ROCm, Intel Arc) are supported, as is Linux ARM64 with an NVIDIA GPU (DGX Spark). macOS on Apple Silicon is available too, but compatibility may vary. Everything installs and runs through [`uv`](https://astral.sh/uv).
 
 ## About this build
 
-This build keeps everything from the original GUI and updates it to the newest training backend, so the latest
-models supported by sd-scripts can be trained from the GUI.
+This build has the features of the original v28.2.0 and uses the same sd-scripts version (v0.13.1). The training
+features and supported models come from the original and from sd-scripts. What this build adds is mostly
+quality-of-life improvements and minor bug fixes, listed under [What's different](#whats-different).
 
-**Two GUIs.** `gui-uv.bat` / `./gui-uv.sh` open the **classic GUI** (the default in this build, with all the
-additions below). `gui-uv-v2.bat` (or `gui-uv.bat --v2`) opens bmaltais's new **GUI v2** (v28.1.0). Both share
-the training runner and the LoRA tools (Post-Hoc EMA, Resize SVD method). GUI v2's LoRA tab also trains
-**MOSS-Image** (pick *moss_image* as the architecture; classic MOSS configs open there), with the classic GUI's
-*Save in ComfyUI format* and its MOSS-Image, Anima and Replica checks before a run starts. With *Also save a
-classic GUI .json* (in *Configuration File*, under Open, on by default) GUI v2's Save writes `<name>.toml` and `<name>.json`, and each Start
-saves `<output name>_<date>.json` like the classic GUI, so one config opens in both GUIs. Settings that only one GUI
-has (Noise offset type, the model list, v2's validation options...) are kept as they were. Runs from GUI v2's
-*Add to queue* get the same checks, classic `.json` and ComfyUI save as *Start training*.
+**Two GUIs.** `gui-uv.bat` / `./gui-uv.sh` open the **classic GUI**, the default in this build. `gui-uv-v2.bat` (or
+`gui-uv.bat --v2`) opens **GUI v2**, the default in the original.
 
 **torch and xformers.** This build stays on **torch 2.7.0 + xformers 0.0.30**, while bmaltais v28 moved to torch
 2.11.0 + xformers 0.0.35. On Windows only xformers 0.0.30 brings its own FlashAttention-2: 0.0.35 looks for it in
@@ -58,42 +51,49 @@ To check which attention xformers uses, run
 `uv run python -c "import torch, xformers.ops.fmha as f; q=torch.randn(1,256,8,64,device='cuda',dtype=torch.bfloat16); print(f._dispatch_fw(f.Inputs(q,q,q), False).NAME)"`:
 `fa2F@...` is FlashAttention-2, `cutlassF-pt` is the slow fallback.
 
-### What's new
+The trade-off: torch 2.7.0 lacks security fixes that newer versions have, including one for loading untrusted
+`.ckpt` / `.pth` files. Prefer `.safetensors` files, or use the newer pair.
 
-- **Backend: sd-scripts v0.13.1** (from v0.11.1), with dependencies aligned to it: `transformers` 5.17.0,
-  `diffusers` 0.40.0, `huggingface-hub` 1.32.0, `safetensors` 0.8.0, `accelerate` ≥ 1.15.0.
-- **New in sd-scripts 0.13, available in the GUI:**
-  - **Run control** (LoRA tab, experimental): live status (step, loss, speed, ETA, VRAM) and buttons to
-    *Sample now*, *Save now*, *Save state*, *Pause* (frees VRAM), *Resume* and *Save & stop* a running training.
-    Also writes a per-image loss log (`tools/analyze_run_loss.py` finds images that don't learn well).
-  - **Gradient Checkpointing Skip Blocks** (Anima and MOSS-Image: LoRA, fine-tuning, LLLite): trades spare VRAM
-    for speed. MOSS-Image: about 1 GB more and 8.6 ms faster per block; Anima: 6.5 GB / 0.85 s per step up to
-    19.9 GB / 0.53 s per step with all 28 blocks.
-  - **Replica Devices** (Anima and MOSS-Image LoRA, experimental): multi-GPU training in one process, no DDP,
-    also on Windows. Needs cached latents, cached text encoder outputs and DiT-only training; the GUI checks these
-    and that *Accelerate launch → GPU IDs* doesn't hide the extra GPUs.
-  - **Text Encoder Blocks to Swap** (MOSS-Image): cache text encoder outputs on an 8 GB GPU.
-  - **Post-Hoc EMA** (LoRA → Tools): merge the last checkpoints of a training into one smoother LoRA.
-  - **Resize LoRA → SVD method `qr`**: exact and over 100× faster.
-  - Anima variants with a different number of blocks (e.g. Anima-2.9B) now load.
-- **MOSS-Image LoRA training** on the LoRA tab (details below).
-- **Readable training console:** colours, one-line full-width progress bars, a timestamp on every log line, and
-  "saving checkpoint: …" messages shown as each epoch is saved.
-- **BLIP captioning fixed for transformers 5:** the BLIP tab now uses transformers' own BLIP-large captioning model
-  (`Salesforce/blip-image-captioning-large`) instead of sd-scripts' legacy BLIP code, which no longer runs.
-- **Optional ComfyUI format:** for Anima and HunyuanImage-2.1 LoRAs, tick *Save in ComfyUI format* (next to
-  *Save precision*) to convert every saved LoRA to ComfyUI format after training, keeping the same file names
-  (uses sd-scripts' own converters; the sd-scripts-format version is replaced).
-  MOSS-Image LoRAs, and Anima LoRAs that don't train the text encoder, already load in ComfyUI as saved.
-- All existing model types (SD 1.5/2.x, SDXL, SD3, Flux.1, Lumina, Anima, HunyuanImage-2.1) were re-checked
-  against the new backend.
+### What's different
 
-### ⭐ MOSS-Image
+Compared with the original v28.2.0.
+
+**Quality of life**
+- **One config for both GUIs:** with *Also save a classic GUI .json* (GUI v2's LoRA tab, *Configuration File*, on by
+  default), Save writes `<name>.toml` and `<name>.json`, and each Start or queued run saves
+  `<output name>_<date>.json`. Settings that only one GUI has are kept.
+- **Save in ComfyUI format** (Anima and HunyuanImage-2.1 LoRAs): converts every saved LoRA after training, keeping
+  the file names. The original has a separate conversion tool, which is here too.
+- **Run control** in both GUIs, with live status and *Sample now*, *Save now*, *Save state*, *Pause*, *Resume* and
+  *Save & stop* buttons on the classic GUI's LoRA tab.
+- **Sd-scripts 0.13 options in the classic GUI:** Gradient Checkpointing Skip Blocks and Replica Devices. The
+  original has them in GUI v2 only.
+- **Training console:** colours, one-line progress bars, and a timestamp on every log line.
+- **"Training failed" window** that does not block the Start and Stop buttons, and closes at the next start.
+- **Checks before a run starts** in GUI v2 for settings that cannot work together (MOSS-Image, Anima, Replica
+  Devices).
+- **LoRA post-hoc EMA (folder):** picks the checkpoints by folder, name filter and count, with a preview.
+- **BLIP captioning** stays available: it runs on transformers 5 with `Salesforce/blip-image-captioning-large`.
+- **MOSS-Image in the classic GUI** too (details below).
+
+**Fixes**
+- Anima LoRA in GUI v2: the xformers box is used. It was overridden by the torch attention mode.
+- Opening a classic config with Multires noise in GUI v2 no longer sets Adaptive noise scale to -1, which stopped the
+  run.
+- Classic MOSS-Image configs open in GUI v2 as MOSS-Image, with their text encoder and VAE.
+- *Open* in GUI v2 shows the file picker every time.
+- Opening a config resets the settings the file does not have, in both GUIs. They used to keep the previous values.
+- Package records left half-removed by old uv versions are cleaned up at startup. They made training fail.
+
+### MOSS-Image
 
 [MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) (OpenMOSS) is a 5B single-stream DiT that uses
-**Qwen3.5-9B** as its text encoder and the **FLUX.2 VAE**. LoRAs trained here load in ComfyUI without conversion.
+**Qwen3.5-9B** as its text encoder and the **FLUX.2 VAE**. Its LoRAs load in ComfyUI without conversion.
 
-**How to train one:**
+The original supports MOSS-Image LoRA training in GUI v2 since v28.2.0, and this build uses that version there (pick
+*moss_image* as the architecture). This build also has it in the classic GUI.
+
+**How to train one in the classic GUI:**
 1. **LoRA tab → Model:** set *Pretrained model* to the MOSS-Image DiT: either the first shard
    `diffusion_pytorch_model-00001-of-00003.safetensors` from
    [OpenMOSS-Team/MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base), or a ComfyUI single file
@@ -127,10 +127,10 @@ To check which attention xformers uses, run
 
 ### Install this build
 
-Requirements are the same as the original: **Python 3.10 or 3.11**, Git, and an NVIDIA GPU with a recent driver.
+Requirements are the same as the original: [uv](https://astral.sh/uv) (it installs Python 3.11 itself), Git, and an NVIDIA GPU with a recent driver.
 Always clone with `--recursive` so the matching sd-scripts version is downloaded too.
 
-**Windows (uv, recommended)**
+**Windows**
 
 ```powershell
 git clone --recursive https://github.com/benfy95/kohya_ss.git
@@ -138,21 +138,12 @@ cd kohya_ss
 .\gui-uv.bat
 ```
 
-**Windows (pip)**
-
-```powershell
-git clone --recursive https://github.com/benfy95/kohya_ss.git
-cd kohya_ss
-.\setup.bat
-.\gui.bat
-```
-
 **Linux**
 
 ```bash
 git clone --recursive https://github.com/benfy95/kohya_ss.git
 cd kohya_ss
-./gui-uv.sh        # or: ./setup.sh && ./gui.sh
+./gui-uv.sh
 ```
 
 The detailed guides under [Installation Options](#installation-options) apply unchanged. Just use this repository's
@@ -165,11 +156,7 @@ git pull
 git submodule update --init --recursive
 ```
 
-Then start it again with `gui-uv.bat` (it syncs dependencies automatically), or re-run `setup.bat` for the pip
-install.
-
-> If you are switching an existing *original* kohya_ss install to this build, re-run the installer: the backend
-> needs the newer `transformers` 5 / `diffusers` 0.40 packages.
+Then start it again with `gui-uv.bat` or `./gui-uv.sh`, which syncs the dependencies.
 
 > **Update uv first** (`uv self update`, or `winget upgrade astral-sh.uv` if you installed it with winget). Old uv
 > versions (seen with 0.7.21) leave half-removed package records behind when upgrading, which made training fail
@@ -178,8 +165,8 @@ install.
 
 ### Contributors
 
-- **[benfy95](https://github.com/benfy95)**: maintainer of this build, testing and MOSS-Image training validation
-- **Claude (Anthropic), via Claude Code**: implementation of the backend update, MOSS-Image GUI support and fixes
+- **[benfy95](https://github.com/benfy95)**: maintainer of this build, testing
+- **Claude (Anthropic), via Claude Code**: implementation of the improvements and fixes
 
 All credit for the GUI goes to [bmaltais](https://github.com/bmaltais/kohya_ss) and its contributors, and for the
 training scripts to [kohya-ss](https://github.com/kohya-ss/sd-scripts).
@@ -187,8 +174,8 @@ training scripts to [kohya-ss](https://github.com/kohya-ss/sd-scripts).
 ## Table of Contents
 
 - [About this build](#about-this-build)
-  - [What's new](#whats-new)
-  - [MOSS-Image](#-moss-image)
+  - [What's different](#whats-different)
+  - [MOSS-Image](#moss-image)
   - [Install this build](#install-this-build)
   - [Contributors](#contributors)
 - [Installation Options](#installation-options)
@@ -220,6 +207,7 @@ training scripts to [kohya-ss](https://github.com/kohya-ss/sd-scripts).
 - [License](#license)
 - [Change History](#change-history)
   - [Upcoming release (dev)](#upcoming-release-dev)
+  - [v28.2.0](#v2820)
   - [v28.1.0](#v2810)
   - [v28.0.0](#v2800)
   - [v27.1.0](#v2710)
@@ -523,25 +511,31 @@ This entry collects what is on the `dev` branch. The version number is set when 
 
 Nothing yet.
 
-### v28.1.0
+### v28.2.0
 
 **New**
-- **Queue several trainings.** Every training tab of the new GUI has an **Add to queue** button, and the new Queue tab runs them one after the other. A failed run does not stop the rest. The queue lives in memory, so closing the GUI clears it (#3694).
-- **Extra resolutions.** Train the same images at several sizes: type `768, 512` in the Basic section and the new GUI writes the dataset config for you. Small images skip the sizes above them (#3696).
-- **Make sample images.** The LoRA tab of the new GUI makes the sample images of a LoRA you already trained, without training again (#3698).
-- **Florence-2 captioning.** Utilities > Captioning has a Florence-2 tab for natural-language captions, in both GUIs. The model downloads on first use (#3695).
-- **JPEG XL.** Training, captioning and the image tools read `.jxl` images (#3693).
+- **MOSS-Image LoRA training.** A new LoRA architecture in the new GUI, with the guide's settings applied when you pick it (1024 px, bf16, truncated logit-normal timesteps, cached text encoder outputs, gradient checkpointing, torch attention). Its own options have controls: text encoder, ConvRot INT8 (DiT and text encoder), text encoder block swap, max token length, skipped blocks in sample negatives (#3711).
+- **Native OFTv2 and BOFT LoRA types** for SD1.5, SD2 and SDXL (sd-scripts' own `networks.oft_v2` and `networks.boft`, apart from the LyCORIS ones), with block size, block count, butterfly factor, COFT, shared block, conv and include/exclude patterns (#3710).
+- **Convert LoRA format** (LoRA tools): Anima and HunyuanImage LoRAs to the layout ComfyUI loads and back, and FLUX LoRAs between the ai-toolkit and sd-scripts layouts. A file the converter would damage or only partly convert is refused (#3708).
+- **LoRA post-hoc EMA** (LoRA tools): merge a series of saved checkpoints into one EMA-smoothed LoRA (beta, beta2 or sigma_rel) (#3709).
+- **Resize LoRA**: SVD method `qr` (exact, much faster on large LoRAs). **Merge LoRA**: Concat and Shuffle. **Merge FLUX LoRA**: merge the text encoder LoRA into the clip_l and t5xxl files (#3706).
+- **Additional parameters** on the LeCo and Anima LLLite tabs, like the other training tabs (#3707).
+- **Inpainting training on Textual Inversion** (SD1/2, SDXL) (#3705).
 
 **Fixed**
-- **Merge FLUX LoRA no longer leaves a LoRA out.** A LoRA in the ai-toolkit/PEFT format merged into a model changed nothing unless **Diffusers LoRA** was ticked, and the tab still said "Done". It now reads the format from the file, so that checkbox is gone, and it refuses a merge that cannot work (#3701).
-- The console says when the GUI is ready and which address to open. Add `--inbrowser` to open the page by itself (#3699).
-- A Windows path with `\x` in it, such as `C:\xampp\images`, no longer breaks a saved config or a training run (#3696, #3697).
-- `ipex` is gone from the Dynamo backend list: accelerate rejects it, so every training stopped at launch (#3691). Intel Arc users are not affected.
-- Docker Compose gives the container 1 GB of shared memory, which multi-GPU training and data loader workers need (#3692).
-- In the new GUI, two runs in the same folder no longer overwrite each other's sample prompts (#3694).
-- The DreamBooth step count includes `.bmp` images, and Group Images and dataset balancing no longer skip upper-case extensions such as `.JPG` (#3693).
+- **SageAttention is refused for training.** sd-scripts supports `sageattn` for inference only; training with it raised the loss without any warning. Both GUIs now refuse a training run that selects it, also when it is typed into Additional parameters. Presets that name it still open (#3720).
+- **ROCm and Intel GPUs on Linux:** `gui-uv.sh --use-rocm` and `--use-ipex` no longer swap PyTorch back to the NVIDIA build when a training starts (#3719).
+- The LoRA tab's **Network args** box was ignored: what you typed never reached the training. It now adds your key=value pairs after the ones the form builds, and yours win on a repeated key. A pair without `=` is refused before launch instead of crashing the trainer after the models load (#3713).
+- **HunyuanImage LoRA** defaulted to xformers attention, which crashes at batch size above 1 when captions differ in length. It now defaults to torch attention (#3712).
+- The `train_inpainting` checkbox showed on DreamBooth and Finetune for SD3, FLUX.1, Anima and Lumina, where sd-scripts ignores it. It is gone there (#3705).
+- Ten newer Advanced options (block swap host-to-device, ring size, pinned memory, checkpointing skip blocks, replica devices and warmup, run control, timestep cutoff and uniform ratio, show timesteps offset) have proper labels and help (#3705).
 
-**If you start `kohya_gui.py` from your own environment**, run `uv sync` after updating: JPEG XL support adds a package. The `gui-uv` launchers and Docker install it for you.
+**Behind the scenes**
+- CI starts the real `gui-uv.bat` on Windows for both GUIs on every pull request (#3704).
+
+### v28.1.0
+
+See the [v28.1.0 release notes](https://github.com/bmaltais/kohya_ss/releases/tag/v28.1.0).
 
 ### v28.0.0
 
@@ -554,6 +548,17 @@ See the [v27.1.0 release notes](https://github.com/bmaltais/kohya_ss/releases/ta
 ### v27.0.0
 
 See the [v27.0.0 release notes](https://github.com/bmaltais/kohya_ss/releases/tag/v27.0.0).
+
+### benfy95 build (2026-12-28)
+
+**Changed**
+- Merged bmaltais/kohya_ss v28.2.0 (see v28.2.0 above). It changes no torch, xformers or sd-scripts version, so
+  this build stays on torch 2.7.0 + xformers 0.0.30.
+- GUI v2's MOSS-Image is now upstream's, plus this build's classic config import, start checks, *Train text
+  embedder* and *ConvRot INT8 backward*. The classic GUI's MOSS-Image is unchanged; upstream has none there.
+- LoRA tools: upstream's *LoRA post-hoc EMA* (a list of files) sits next to this build's
+  *LoRA post-hoc EMA (folder)* (pick by folder, name filter and count).
+- SageAttention is refused for training on the classic MOSS-Image settings too: it is inference only.
 
 ### benfy95 build (2026-12-14)
 

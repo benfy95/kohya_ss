@@ -1,19 +1,23 @@
-"""LoRA Post-Hoc EMA: merge several checkpoints of one training run into one LoRA.
+"""LoRA tools tab: merge checkpoints of one training run into an EMA-smoothed LoRA.
 
-Runs sd-scripts/networks/lora_post_hoc_ema.py (sd-scripts 0.13.1). Averaging the
-checkpoints saved near the end of a training reduces the step-to-step fluctuation of
-the weights; see sd-scripts/docs/lora_post_hoc_ema.md.
+Runs sd-scripts' ``networks/lora_post_hoc_ema.py``. The script takes a list of
+checkpoint files (``path...``) and merges them oldest to newest; it sorts them by
+modification time unless ``--no_sort`` is given. The tab mirrors that: one path
+per line in a text box, in the order they should be merged when "Merge in the
+order listed" is on. Lines may hold a ``*`` pattern (Windows has no shell to
+expand it), expanded here in name order.
 """
 
-import fnmatch
+import glob
 import os
-import subprocess
 import sys
 
 import gradio as gr
+from safetensors import safe_open
 
+from .class_tool_runner import ToolRunner
 from .common_gui import (
-    get_folder_path,
+    get_file_path,
     get_saveasfilename_path,
     scriptdir,
     setup_environment,
@@ -23,194 +27,237 @@ from .custom_logging import setup_logging
 log = setup_logging()
 
 folder_symbol = "\U0001f4c2"  # 📂
+
 PYTHON = sys.executable
-LORA_EXTS = (".safetensors",)
+
+runner = ToolRunner()
+
+DEFAULT_BETA = 0.95
 
 
-def select_checkpoints(
-    folder: str, name_filter: str = "", last_n=0, exclude: str = ""
-) -> list:
-    """LoRA files of `folder` matching `name_filter` (wildcards, or a plain prefix),
-    oldest to newest by modification time, limited to the newest `last_n` (0 = all).
-    `exclude` (the output file) is never selected."""
-    if not folder or not os.path.isdir(folder):
-        return []
-    pattern = (name_filter or "").strip() or "*"
-    if not any(c in pattern for c in "*?["):
-        pattern += "*"
-    exclude_abs = os.path.normcase(os.path.abspath(exclude)) if exclude else None
-    files = []
-    for name in os.listdir(folder):
-        path = os.path.join(folder, name)
-        if not name.lower().endswith(LORA_EXTS) or not os.path.isfile(path):
+def expand_paths(text: str) -> list:
+    """One checkpoint path per line.
+
+    A line naming an existing file is taken literally (``epoch[1].safetensors``
+    is a file, not a pattern). Otherwise a line with glob characters expands in
+    name order; one that matches nothing stays as written, so ``check_inputs``
+    refuses the run naming it instead of the checkpoint silently vanishing.
+    """
+    paths = []
+    for line in (text or "").splitlines():
+        line = line.strip().strip('"')
+        if not line:
             continue
-        if not fnmatch.fnmatch(name.lower(), pattern.lower()):
-            continue
-        if exclude_abs and os.path.normcase(os.path.abspath(path)) == exclude_abs:
-            continue
-        files.append(path)
-    files.sort(key=lambda p: (os.path.getmtime(p), p))
-    n = int(last_n or 0)
-    return files[-n:] if n > 0 else files
+        matches = []
+        if not os.path.isfile(line) and glob.has_magic(line):
+            matches = sorted(glob.glob(line))
+        paths.extend(matches or [line])
+    unique = []
+    for path in paths:
+        if path not in unique:
+            unique.append(path)
+    return unique
 
 
-def first_file_weight(count: int, beta: float) -> float:
-    """Share of the oldest file in the result with a fixed beta (docs table)."""
-    return beta ** max(0, count - 1)
+def merge_order(paths: list, no_sort: bool) -> list:
+    """The order the script merges in: modification time, or as listed."""
+    if no_sort:
+        return list(paths)
+    return sorted(paths, key=os.path.getmtime)
 
 
-def preview(folder, name_filter, last_n, beta, sigma_rel, output_file) -> str:
-    files = select_checkpoints(folder, name_filter, last_n, output_file)
-    if not files:
-        return "No matching `.safetensors` files."
-    lines = [f"**{len(files)} checkpoint(s)**, oldest first:"]
-    lines += [f"{i + 1}. `{os.path.basename(p)}`" for i, p in enumerate(files)]
-    if len(files) < 2:
-        lines.append("\nAt least 2 checkpoints are needed.")
-    elif not sigma_rel:
-        w = first_file_weight(len(files), float(beta or 0.95))
-        lines.append(
-            f"\nWith beta {float(beta or 0.95):g}, the oldest file makes up {w:.0%} of the result. "
-            "Use only checkpoints from the end of the training, or lower beta / use Sigma rel."
+def default_destination(paths: list, no_sort: bool) -> str:
+    """``<newest checkpoint>_ema.safetensors`` next to the last file merged."""
+    last = merge_order(paths, no_sort)[-1]
+    stem, _ = os.path.splitext(last)
+    return f"{stem}_ema.safetensors"
+
+
+def _same_file(a: str, b: str) -> bool:
+    if os.path.exists(a) and os.path.exists(b):
+        return os.path.samefile(a, b)
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(
+        os.path.realpath(b)
+    )
+
+
+def build_command(paths, dst, no_sort, beta, beta2, sigma_rel) -> list:
+    """The argv list (no shell, every path is one item). Unset numbers are not sent."""
+    run_cmd = [PYTHON, f"{scriptdir}/sd-scripts/networks/lora_post_hoc_ema.py"]
+    run_cmd += list(paths)
+    run_cmd += ["--output_file", dst]
+    if no_sort:
+        run_cmd.append("--no_sort")
+    if sigma_rel is not None:
+        # the script ignores beta and beta2 when sigma_rel is given
+        run_cmd += ["--sigma_rel", str(sigma_rel)]
+    else:
+        run_cmd += ["--beta", str(beta)]
+        if beta2 is not None:
+            run_cmd += ["--beta2", str(beta2)]
+    return run_cmd
+
+
+def check_inputs(paths, dst, beta, beta2, sigma_rel) -> str | None:
+    """Return why the merge cannot start, or ``None`` when it can."""
+    if not paths:
+        return "Please list the LoRA checkpoints to merge, one path per line"
+    if len(paths) < 2:
+        return (
+            "Please list at least two LoRA checkpoints: an EMA of one file is that file"
         )
-    return "  \n".join(lines)
-
-
-def build_command(files, output_file, beta, beta2, sigma_rel) -> list:
-    cmd = [
-        PYTHON,
-        os.path.join(scriptdir, "sd-scripts", "networks", "lora_post_hoc_ema.py"),
-    ]
-    cmd += list(files)
-    cmd += [
-        "--output_file",
-        output_file,
-        "--no_sort",
-    ]  # files are already in time order
-    if sigma_rel:
-        cmd += ["--sigma_rel", str(float(sigma_rel))]
+    for path in paths:
+        if not os.path.isfile(path):
+            return f"Not a file: {path}"
+        if not path.lower().endswith(".safetensors"):
+            return f"LoRA checkpoints must be .safetensors files: {path}"
+        try:
+            with safe_open(path, framework="pt"):
+                pass
+        except Exception as e:
+            return f"Cannot read {path} as safetensors: {e}"
+    for path in paths:
+        if _same_file(path, dst):
+            return "The output would overwrite a checkpoint: choose another file name"
+    if sigma_rel is not None:
+        if sigma_rel <= 0:
+            return "sigma_rel must be greater than 0"
     else:
-        cmd += ["--beta", str(float(beta))]
-        if beta2:
-            cmd += ["--beta2", str(float(beta2))]
-    return cmd
+        for name, value in (("beta", beta), ("beta2", beta2)):
+            if value is not None and not 0 <= value <= 1:
+                return f"{name} must be between 0 and 1"
+        if beta is None:
+            return "Please set beta, or sigma_rel"
+    return None
 
 
-def merge(folder, name_filter, last_n, beta, beta2, sigma_rel, output_file):
-    if not output_file:
-        gr.Warning("Choose an output file.")
+def merge_lora_post_hoc_ema(files, dst, no_sort, beta, beta2, sigma_rel):
+    paths = expand_paths(files)
+    dst = (dst or "").strip()
+    if paths and all(os.path.isfile(p) for p in paths):
+        if not dst:
+            dst = default_destination(paths, no_sort)
+        elif not dst.lower().endswith(".safetensors"):
+            dst += ".safetensors"
+
+    problem = check_inputs(paths, dst, beta, beta2, sigma_rel)
+    if problem:
+        log.error(problem)
         return
-    if not output_file.lower().endswith(".safetensors"):
-        output_file += ".safetensors"
-    files = select_checkpoints(folder, name_filter, last_n, output_file)
-    if len(files) < 2:
-        gr.Warning("At least 2 matching checkpoints are needed.")
-        return
-    cmd = build_command(files, output_file, beta, beta2, sigma_rel)
-    log.info(f"Executing command: {' '.join(cmd)}")
-    result = subprocess.run(cmd, env=setup_environment())
-    if result.returncode == 0 and os.path.isfile(output_file):
-        log.info(f"Saved Post-Hoc EMA LoRA: {output_file}")
-        gr.Info(f"Saved {os.path.basename(output_file)}")
-    else:
-        log.error(f"Post-Hoc EMA merge failed (exit code {result.returncode}).")
-        gr.Warning("Post-Hoc EMA merge failed, see the console.")
+
+    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    run_cmd = build_command(paths, dst, no_sort, beta, beta2, sigma_rel)
+    log.info(f"Executing command: {' '.join(run_cmd)}")
+
+    returncode = runner.run(run_cmd, env=setup_environment())
+    runner.report(log, returncode, "merging")
+    if returncode == 0 and not runner.stopped:
+        if os.path.isfile(dst):
+            log.info(f"EMA LoRA saved to {dst}")
+        else:
+            log.error(f"The merge ended without writing {dst}, see the console")
+
+
+###
+# Gradio UI
+###
+
+
+def add_file(files, picked):
+    """Append the picked checkpoint to the list (a cancelled dialog adds nothing)."""
+    if not picked or picked in expand_paths(files):
+        return files
+    return f"{files.rstrip()}\n{picked}".lstrip("\n")
+
+
+def pick_checkpoint(files, lora_ext, lora_ext_name):
+    return add_file(files, get_file_path("", lora_ext, lora_ext_name))
 
 
 def gradio_lora_post_hoc_ema_tab(headless=False):
-    with gr.Tab("Post-Hoc EMA"):
+    with gr.Tab("LoRA post-hoc EMA"):
+        lora_ext = gr.Textbox(value="*.safetensors", visible=False)
+        lora_ext_name = gr.Textbox(value="LoRA model types", visible=False)
         gr.Markdown(
-            "Merge several checkpoints of **one training run** into one LoRA with an "
-            "exponential moving average. Averaging the checkpoints from the end of a training "
-            "smooths out step-to-step noise and can give a more stable LoRA than the last one. "
-            "Needs only the checkpoint files (no base model, no GPU). Save checkpoints during "
-            "training with *Save every N epochs/steps*."
+            "Merge several checkpoints of **one** training run into one LoRA with an "
+            "exponential moving average (Post-Hoc EMA). Checkpoints near the end of "
+            "a run fluctuate; their average is often steadier than the last one. "
+            "CPU only, no base model needed. List the checkpoints saved during "
+            "training (`--save_every_n_epochs` / `--save_every_n_steps`)."
         )
-        with gr.Group(), gr.Row():
-            folder = gr.Textbox(
-                label="Checkpoint folder",
-                placeholder="Usually the output folder",
-                interactive=True,
-            )
-            folder_button = gr.Button(
-                folder_symbol,
-                elem_id="open_folder_small",
-                elem_classes=["tool"],
-                visible=(not headless),
-            )
-            folder_button.click(get_folder_path, outputs=folder, show_progress=False)
-            name_filter = gr.Textbox(
-                label="File name filter",
-                placeholder="e.g. my_lora-0000 or my_lora-*.safetensors",
-                info="Plain text matches the start of the name; * and ? are wildcards",
-                interactive=True,
-            )
-            last_n = gr.Number(
-                label="Use the last N checkpoints",
-                value=0,
-                minimum=0,
-                step=1,
-                precision=0,
-                info="0 = all matching files. Typically the last quarter of the training",
-                interactive=True,
-            )
         with gr.Row():
-            beta = gr.Number(
-                label="Beta",
-                value=0.95,
-                minimum=0.0,
-                maximum=1.0,
-                step=0.01,
-                info="Decay rate. Higher = more weight on older checkpoints",
+            files = gr.Textbox(
+                label="LoRA checkpoints (one path per line, * allowed)",
+                placeholder="/path/my_lora-000016.safetensors\n/path/my_lora-000018.safetensors",
+                lines=5,
                 interactive=True,
+                scale=9,
             )
-            beta2 = gr.Number(
-                label="Beta 2",
-                value=0,
-                minimum=0.0,
-                maximum=1.0,
-                step=0.01,
-                info="Decay rate at the last file (linear from Beta). 0 = off",
-                interactive=True,
-            )
-            sigma_rel = gr.Number(
-                label="Sigma rel (Power Function EMA)",
-                value=0,
-                minimum=0.0,
-                step=0.01,
-                info="EDM2 Power Function EMA instead of Beta, e.g. 0.2. 0 = off",
-                interactive=True,
-            )
-        with gr.Group(), gr.Row():
-            output_file = gr.Textbox(
-                label="Output file",
-                placeholder="e.g. D:/loras/my_lora_ema.safetensors",
-                interactive=True,
-            )
-            output_button = gr.Button(
+            button_files = gr.Button(
                 folder_symbol,
                 elem_id="open_folder_small",
                 elem_classes=["tool"],
                 visible=(not headless),
             )
-            exts = gr.Textbox(value="*.safetensors", visible=False)
-            exts_name = gr.Textbox(value="LoRA", visible=False)
-            output_button.click(
-                get_saveasfilename_path,
-                inputs=[output_file, exts, exts_name],
-                outputs=output_file,
+            button_files.click(
+                pick_checkpoint,
+                inputs=[files, lora_ext, lora_ext_name],
+                outputs=files,
                 show_progress=False,
             )
-        selection = gr.Markdown("")
-        with gr.Row():
-            preview_button = gr.Button("Preview selection", variant="secondary")
-            merge_button = gr.Button("Merge checkpoints", variant="primary")
-        inputs = [folder, name_filter, last_n, beta, sigma_rel, output_file]
-        preview_button.click(
-            preview, inputs=inputs, outputs=selection, show_progress=False
+        no_sort = gr.Checkbox(
+            label="Merge in the order listed",
+            value=False,
+            info="Off: oldest to newest by file modification time. Turn on when the "
+            "times are not in training order (for example after copying the files).",
         )
+        with gr.Row():
+            beta = gr.Number(
+                label="beta",
+                value=DEFAULT_BETA,
+                minimum=0,
+                maximum=1,
+                info="Decay rate. Higher keeps more of the older checkpoints.",
+            )
+            beta2 = gr.Number(
+                label="beta2 (optional)",
+                value=None,
+                minimum=0,
+                maximum=1,
+                info="Decay rate at the last file; beta moves linearly to it.",
+            )
+            sigma_rel = gr.Number(
+                label="sigma_rel (optional)",
+                value=None,
+                minimum=0,
+                info="Power Function EMA (try 0.05 to 0.25). When set, beta and "
+                "beta2 are ignored.",
+            )
+        with gr.Group(), gr.Row():
+            dst = gr.Textbox(
+                label="Save to (optional)",
+                placeholder="Empty: next to the newest checkpoint, as <name>_ema.safetensors",
+                interactive=True,
+            )
+            button_dst = gr.Button(
+                folder_symbol,
+                elem_id="open_folder_small",
+                elem_classes=["tool"],
+                visible=(not headless),
+            )
+            button_dst.click(
+                get_saveasfilename_path,
+                inputs=[dst, lora_ext, lora_ext_name],
+                outputs=dst,
+                show_progress=False,
+            )
+
+        with gr.Row():
+            merge_button = gr.Button("Merge checkpoints (EMA)")
+            runner.stop_button()
+
         merge_button.click(
-            merge,
-            inputs=[folder, name_filter, last_n, beta, beta2, sigma_rel, output_file],
+            merge_lora_post_hoc_ema,
+            inputs=[files, dst, no_sort, beta, beta2, sigma_rel],
             show_progress=False,
-        ).then(preview, inputs=inputs, outputs=selection, show_progress=False)
+        )

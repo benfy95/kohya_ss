@@ -26,7 +26,7 @@ from kohya_gui import (
     common_gui,
     finetune_gui,
     lora_gui,
-    lora_post_hoc_ema_gui as ema,
+    lora_post_hoc_ema_folder_gui as ema,
     resize_lora_gui,
 )
 import test_anima_finetune_gui as anima_ft

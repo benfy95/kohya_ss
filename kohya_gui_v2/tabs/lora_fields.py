@@ -12,13 +12,21 @@ from kohya_gui.lora_gui import LORA_TYPES_MODULE_DROPOUT, LORA_TYPES_RANK_DROPOU
 
 from ..accelerate_launch_fields import accelerate_launch_fields
 from ..additional_parameters_field import additional_parameters_fields
-from ..arch_scope import scope_archs, scope_choices, vae_scope
+from ..arch_scope import hide_fields, scope_archs, scope_choices, vae_scope
 from ..extra_resolutions_field import extra_resolutions_fields
 from ..fields import FieldRegistry, FieldSpec, VisibleWhen, Widget
 from ..essentials import arrange_first_view
 from ..ready_defaults import ready_to_train
 from ..run_coercers import with_v1_run_coercers
-from .lora_derivations import LYCORIS_PRESETS_CHOICES
+from .lora_derivations import (
+    BOFT_TYPE,
+    COFT_EPS_DEFAULT,
+    LYCORIS_PRESETS_CHOICES,
+    MOSS_IMAGE_TYPE,
+    NATIVE_ORTHOGONAL_ARCHS,
+    NATIVE_ORTHOGONAL_TYPES,
+    OFT_V2_TYPE,
+)
 from .lora_derivations import derive as derive_lora
 from .lora_fields_generated import LORA_FIELDS
 
@@ -36,6 +44,7 @@ ARCHITECTURE_CHOICES = [
 
 _LORA_TYPES = [
     "Anima",
+    BOFT_TYPE,
     "Flux1",
     "Flux1 OFT",
     "HunyuanImage-2.1",
@@ -45,7 +54,7 @@ _LORA_TYPES = [
     "Kohya LoKr",
     "LoRA-FA",
     "Lumina",
-    "MOSS-Image",
+    MOSS_IMAGE_TYPE,
     "LyCORIS/BOFT",
     "LyCORIS/Diag-OFT",
     "LyCORIS/DyLoRA",
@@ -54,6 +63,7 @@ _LORA_TYPES = [
     "LyCORIS/LoHa",
     "LyCORIS/LoKr",
     "LyCORIS/Native Fine-Tuning",
+    OFT_V2_TYPE,
     "Standard",
 ]
 
@@ -90,6 +100,9 @@ _KOHYA_ADVANCED_TYPES = frozenset(
     }
 )
 _FACTOR_TYPES = frozenset({"Kohya LoKr", "LyCORIS/LoKr"})
+_NATIVE_ORTHOGONAL = frozenset(NATIVE_ORTHOGONAL_TYPES)
+_NATIVE_OFT_V2 = frozenset({OFT_V2_TYPE})
+_NATIVE_BOFT = frozenset({BOFT_TYPE})
 _BYPASS_MODE_TYPES = frozenset({"LyCORIS/LoCon", "LyCORIS/LoHa", "LyCORIS/LoKr"})
 _USE_CP_TYPES = frozenset({"LyCORIS/LoKr"})
 _USE_TUCKER_TYPES = frozenset(
@@ -133,9 +146,10 @@ _TRAIN_NORM_TYPES = frozenset(
 )
 _DECOMPOSE_BOTH_TYPES = frozenset({"LyCORIS/LoKr"})
 # Rank/module dropout: the same sets v1 shows, which since GH #3389 (b1cce441)
-# include the modern native types (Flux1, Anima, Lumina, HunyuanImage-2.1).
-_RANK_DROPOUT_TYPES = LORA_TYPES_RANK_DROPOUT
-_MODULE_DROPOUT_TYPES = LORA_TYPES_MODULE_DROPOUT
+# include the modern native types (Flux1, Anima, Lumina, HunyuanImage-2.1);
+# MOSS-Image's networks.lora_generic reads both (v1 has no such type).
+_RANK_DROPOUT_TYPES = LORA_TYPES_RANK_DROPOUT | {MOSS_IMAGE_TYPE}
+_MODULE_DROPOUT_TYPES = LORA_TYPES_MODULE_DROPOUT | {MOSS_IMAGE_TYPE}
 _LYCORIS_PRESET_TYPES = frozenset(
     {
         "LyCORIS/DyLoRA",
@@ -171,25 +185,38 @@ _LORAPLUS_TYPES = frozenset(
 
 # LoRA types per architecture, mirroring the checks in kohya_gui/lora_gui.py
 # train_model(): Flux1 takes its own types and LyCORIS; Anima its own and the
-# native LoHa/LoKr; Lumina and HunyuanImage only their own; native LoHa/LoKr
-# also run on SDXL. Every other architecture takes the general types.
+# native LoHa/LoKr; Lumina and HunyuanImage only their own; MOSS-Image its own
+# (networks.lora_generic) and the native LoHa/LoKr, as the trainer's guide says;
+# native LoHa/LoKr also run on SDXL. Every other architecture takes the general
+# types.
 _NATIVE_TYPES = ["Kohya LoHa", "Kohya LoKr"]
 _GENERAL_TYPES = [
     t
     for t in _LORA_TYPES
     if t
-    not in {"Anima", "Flux1", "Flux1 OFT", "HunyuanImage-2.1", "Lumina", "MOSS-Image"}
+    not in {
+        "Anima",
+        "Flux1",
+        "Flux1 OFT",
+        "HunyuanImage-2.1",
+        "Lumina",
+        MOSS_IMAGE_TYPE,
+    }
     and t not in _NATIVE_TYPES
+    and t not in NATIVE_ORTHOGONAL_TYPES
+]
+# networks.oft_v2 / networks.boft train only SD1, SD2 and SDXL.
+_SD_TYPES = [
+    t for t in _LORA_TYPES if t in _GENERAL_TYPES or t in NATIVE_ORTHOGONAL_TYPES
 ]
 _LORA_TYPES_BY_ARCH = {
     "flux1": ["Flux1", "Flux1 OFT"] + [t for t in _GENERAL_TYPES if "LyCORIS/" in t],
     "anima": ["Anima"] + _NATIVE_TYPES,
     "lumina": ["Lumina"],
-    # benfy95 build: MOSS-Image trains networks.lora_generic or the native
-    # LoHa/LoKr, like the classic GUI (lora_gui.py train_model).
-    "moss_image": ["MOSS-Image"] + _NATIVE_TYPES,
     "hunyuan_image": ["HunyuanImage-2.1"],
-    "sdxl": _GENERAL_TYPES + _NATIVE_TYPES,
+    "moss_image": [MOSS_IMAGE_TYPE] + _NATIVE_TYPES,
+    "sdxl": _SD_TYPES + _NATIVE_TYPES,
+    **{arch: _SD_TYPES for arch in NATIVE_ORTHOGONAL_ARCHS - {"sdxl"}},
 }
 
 
@@ -386,6 +413,140 @@ GUI_ONLY_FIELDS = [
         group="network",
         training_types=frozenset({"lora"}),
         visible_when=_lora_type_in(_DECOMPOSE_BOTH_TYPES),
+    ),
+    # Native OFTv2 / BOFT (networks.oft_v2, networks.boft): see the note in
+    # lora_derivations.py. Block size stands in for the rank (Network rank and
+    # alpha hide for these types); the dropout is the Network dropout field.
+    FieldSpec(
+        name="oft_block_size",
+        widget=Widget.NUMBER,
+        default=0,
+        label="Block size",
+        info=(
+            "Size of each rotation block (instead of the rank). 0 keeps "
+            "sd-scripts' default: 32 for OFTv2, 4 for BOFT."
+        ),
+        gui_only=True,
+        group="network",
+        training_types=frozenset({"lora"}),
+        visible_when=_lora_type_in(_NATIVE_ORTHOGONAL),
+    ),
+    FieldSpec(
+        name="boft_block_num",
+        widget=Widget.NUMBER,
+        default=0,
+        label="BOFT block count",
+        info=(
+            "Blocks per layer; the block size follows from it, so it replaces "
+            "Block size. 0 uses Block size."
+        ),
+        gui_only=True,
+        group="network",
+        training_types=frozenset({"lora"}),
+        visible_when=_lora_type_in(_NATIVE_BOFT),
+    ),
+    FieldSpec(
+        name="boft_n_butterfly_factor",
+        widget=Widget.NUMBER,
+        default=1,
+        label="BOFT butterfly factors",
+        info=(
+            "1 is a plain block-diagonal OFT with a scale. Larger values add "
+            "butterfly permutations and need an even block size and count."
+        ),
+        gui_only=True,
+        group="network",
+        training_types=frozenset({"lora"}),
+        visible_when=_lora_type_in(_NATIVE_BOFT),
+    ),
+    FieldSpec(
+        name="oft_coft",
+        widget=Widget.CHECKBOX,
+        default=False,
+        label="Constrained OFT (COFT)",
+        info="Project the rotation onto a small ball at each step.",
+        gui_only=True,
+        group="network",
+        training_types=frozenset({"lora"}),
+        visible_when=_lora_type_in(_NATIVE_OFT_V2),
+    ),
+    FieldSpec(
+        name="oft_coft_eps",
+        widget=Widget.NUMBER,
+        default=COFT_EPS_DEFAULT,
+        label="COFT radius",
+        info="The constraint radius (sd-scripts' default is 6e-5).",
+        gui_only=True,
+        group="network",
+        training_types=frozenset({"lora"}),
+        visible_when=VisibleWhen(
+            deps=frozenset({"LoRA_type", "oft_coft"}),
+            predicate=lambda values: values.get("LoRA_type") == OFT_V2_TYPE
+            and bool(values.get("oft_coft")),
+        ),
+    ),
+    FieldSpec(
+        name="oft_block_share",
+        widget=Widget.CHECKBOX,
+        default=False,
+        label="Share one block",
+        info="One rotation block shared by all blocks of a layer (fewer parameters).",
+        gui_only=True,
+        group="network",
+        training_types=frozenset({"lora"}),
+        visible_when=_lora_type_in(_NATIVE_OFT_V2),
+    ),
+    FieldSpec(
+        name="oft_enable_conv",
+        widget=Widget.CHECKBOX,
+        default=False,
+        label="Train 3x3 convolutions",
+        info="Also adapt the 3x3 Conv2d layers (ResNet blocks, up/down samplers).",
+        gui_only=True,
+        group="network",
+        training_types=frozenset({"lora"}),
+        visible_when=_lora_type_in(_NATIVE_ORTHOGONAL),
+    ),
+    FieldSpec(
+        name="oft_auto_adjust",
+        widget=Widget.CHECKBOX,
+        default=True,
+        label="Auto-adjust block size",
+        info=(
+            "When a layer does not divide by the block size, use the nearest "
+            "one that does. Off stops with an error instead."
+        ),
+        gui_only=True,
+        group="network",
+        training_types=frozenset({"lora"}),
+        visible_when=_lora_type_in(_NATIVE_ORTHOGONAL),
+    ),
+    FieldSpec(
+        name="oft_include_patterns",
+        widget=Widget.TEXTBOX,
+        default="",
+        label="Include patterns",
+        info=(
+            "Only modules whose name fully matches. One regex, or a Python "
+            "list: ['.*attn1.*','.*ff.*']. Spaces are removed."
+        ),
+        placeholder="(Optional) eg: ['.*attn1.*','.*ff.*']",
+        gui_only=True,
+        group="network",
+        training_types=frozenset({"lora"}),
+        visible_when=_lora_type_in(_NATIVE_ORTHOGONAL),
+    ),
+    FieldSpec(
+        name="oft_exclude_patterns",
+        widget=Widget.TEXTBOX,
+        default="",
+        label="Exclude patterns",
+        info="Skip modules whose name fully matches. Same format as Include patterns.",
+        placeholder="(Optional) eg: .*attn2.*",
+        gui_only=True,
+        group="network",
+        training_types=frozenset({"lora"}),
+        visible_when=_lora_type_in(_NATIVE_ORTHOGONAL),
     ),
     # LyCORIS/iA3 is no longer offered (v1 7e1f1513, GH #3192: the pinned
     # lycoris has no ia3 algorithm). Kept, never shown, so a preset that carries
@@ -631,6 +792,19 @@ GUI_ONLY_FIELDS = [
         training_types=frozenset({"lora"}),
         visible_when=_lora_type_in(frozenset({"Anima", "HunyuanImage-2.1"})),
     ),
+    # benfy95 build: a classic MOSS-Image setting upstream leaves out of v2 as
+    # rare (gap-analysis-lora.md); kept so a classic config does not lose it.
+    FieldSpec(
+        name="convrot_int8_bwd",
+        widget=Widget.DROPDOWN,
+        default="bf16",
+        label="Convrot int8 bwd",
+        info="backward mode of the ConvRot INT8 layers (DiT and text encoder). bf16 (default): transient dequantized matmul, most accurate. int8: reuse the fused int8 GEMM for grad_x (faster, quantizes the gradients slightly, requires triton and CUDA)",
+        archs=frozenset(["moss_image"]),
+        training_types=frozenset({"lora"}),
+        group="advanced",
+        choices=["bf16", "int8"],
+    ),
     # benfy95 build: the classic GUI's MOSS-Image "Train text embedder"
     # (network_args train_text_embedder=True, see lora_derivations.py).
     FieldSpec(
@@ -644,7 +818,7 @@ GUI_ONLY_FIELDS = [
         archs=frozenset({"moss_image"}),
         training_types=frozenset({"lora"}),
         visible_when=_lora_type_in(
-            frozenset({"MOSS-Image", "Kohya LoHa", "Kohya LoKr"})
+            frozenset({MOSS_IMAGE_TYPE, "Kohya LoHa", "Kohya LoKr"})
         ),
     ),
     FieldSpec(
@@ -816,11 +990,18 @@ def _text_encoder_lr_from_toml(value):
     return "" if value in ("", None) else str(value)
 
 
+# Native OFTv2/BOFT take a block size (its own field) in place of the rank, and
+# ignore alpha.
+_NOT_NATIVE_ORTHOGONAL = VisibleWhen(
+    deps=frozenset({"LoRA_type"}),
+    predicate=lambda values: values.get("LoRA_type") not in NATIVE_ORTHOGONAL_TYPES,
+)
+
 _SPEC_CHANGES = {
     **_CHROMA_SPEC_CHANGES,
+    "network_dim": {"visible_when": _NOT_NATIVE_ORTHOGONAL},
+    "network_alpha": {"visible_when": _NOT_NATIVE_ORTHOGONAL},
     "text_encoder_lr": {"from_toml": _text_encoder_lr_from_toml},
-    # benfy95 build: HunyuanImage and MOSS-Image share this field.
-    "text_encoder": {"label": "Text encoder path"},
 }
 
 
@@ -831,6 +1012,40 @@ def _with_spec_changes(specs):
     ]
 
 
+# The Network args box. `network_module` and `network_args` are the run's values
+# and derive() builds them from the LoRA type and its fields, so they have no
+# widget of their own (the components stay, hidden, so a saved config still
+# opens and saves; a typed value would be overwritten). What a person types is
+# this GUI-only field: it saves and opens exactly as typed, and derive() adds
+# its tokens after the derived ones.
+_EXTRA_NETWORK_ARGS = FieldSpec(
+    name="extra_network_args",
+    widget=Widget.TEXTBOX,
+    default="",
+    label="Network args",
+    info=(
+        "Extra key=value pairs for the network module, added after the ones "
+        "this form builds from its other fields; a key repeated here takes your "
+        "value. Separate pairs with spaces, no spaces inside a pair or a "
+        "value, and use single quotes (double quotes are removed)."
+    ),
+    gui_only=True,
+    group="network",
+    training_types=frozenset({"lora"}),
+)
+
+
+def _with_extra_network_args(specs):
+    """`specs` with the derived network fields hidden and the box right after
+    `network_args`."""
+    out = []
+    for spec in hide_fields(specs, ["network_module", "network_args"]):
+        out.append(spec)
+        if spec.name == "network_args":
+            out.append(_EXTRA_NETWORK_ARGS)
+    return out
+
+
 LORA_REGISTRY = FieldRegistry(
     arrange_first_view(
         ready_to_train(
@@ -838,9 +1053,11 @@ LORA_REGISTRY = FieldRegistry(
             + accelerate_launch_fields("lora")
             + additional_parameters_fields("lora")
             + extra_resolutions_fields("lora")
-            + _with_spec_changes(
-                scope_choices(
-                    scope_archs(with_v1_run_coercers(LORA_FIELDS), _ARCH_SCOPES)
+            + _with_extra_network_args(
+                _with_spec_changes(
+                    scope_choices(
+                        scope_archs(with_v1_run_coercers(LORA_FIELDS), _ARCH_SCOPES)
+                    )
                 )
             ),
             "lora",
